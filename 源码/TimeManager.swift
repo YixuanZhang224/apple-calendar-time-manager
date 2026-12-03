@@ -8,11 +8,41 @@ import AppKit
 import ServiceManagement
 #endif
 
+struct ReminderEntry: Identifiable {
+    let item: EKReminder
+    let due: Date?
+    let labels: Set<String>
+
+    var id: String { item.calendarItemIdentifier }
+    var title: String { item.title ?? "提醒事项" }
+    var listID: String { item.calendar.calendarIdentifier }
+
+    init(_ item: EKReminder) {
+        self.item = item
+        due = item.dueDateComponents.flatMap { components in
+            var dated = components
+            if components.hour == nil || components.timeZone == nil {
+                dated.calendar = localCalendar
+                dated.timeZone = localCalendar.timeZone
+            }
+            return dated.date ?? localCalendar.date(from: dated)
+        }
+        labels = ReminderLabels.read(title: item.title ?? "", notes: item.notes ?? "")
+    }
+
+    var dateLabel: String {
+        guard let due else { return "无日期" }
+        let components = item.dueDateComponents
+        return calendarDate(due, format: components?.hour == nil ? "M 月 d 日" : "M 月 d 日 HH:mm")
+    }
+}
+
 @MainActor
 final class TimeManager: ObservableObject {
     @Published private(set) var log = ActivityLog()
     @Published private(set) var plannedEvents: [EKEvent] = []
-    @Published private(set) var dueReminders: [EKReminder] = []
+    @Published private(set) var reminders: [ReminderEntry] = []
+    @Published private(set) var reminderLists: [EKCalendar] = []
     @Published private(set) var availableSources: [EKSource] = []
     @Published private(set) var calendarAccess = EKEventStore.authorizationStatus(for: .event)
     @Published private(set) var remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
@@ -54,6 +84,7 @@ final class TimeManager: ObservableObject {
     @Published private(set) var reviewTime = Date()
 
     private let store = EKEventStore()
+    private var reminderFetchVersion = 0
     private let defaults = UserDefaults.standard
     private let logURL: URL
     #if os(macOS)
@@ -79,6 +110,25 @@ final class TimeManager: ObservableObject {
     }
 
     var syncReflectionsToCalendar: Bool { log.syncReflectionsToCalendar ?? false }
+
+    var dueReminders: [EKReminder] { filteredReminders(scope: .due).map(\.item) }
+
+    var preferredReminderList: String {
+        if let lastUsed = defaults.string(forKey: "lastReminderList"),
+           reminderLists.contains(where: { $0.calendarIdentifier == lastUsed && $0.allowsContentModifications }) {
+            return lastUsed
+        }
+        return ""
+    }
+
+    func filteredReminders(scope: ReminderScope, list: String = "", label: String = "") -> [ReminderEntry] {
+        let nextDay = ReviewPeriod.day.interval(at: .now).end
+        return reminders.filter {
+            scope.includes(due: $0.due, before: nextDay) &&
+                (list.isEmpty || $0.listID == list) &&
+                (label.isEmpty || $0.labels.contains(label))
+        }
+    }
 
     var pendingCount: Int { log.records.filter { !$0.mirrored }.count }
     var hasCalendarAccess: Bool { calendarAccess == .fullAccess }
@@ -120,6 +170,12 @@ final class TimeManager: ObservableObject {
             }
         }
         #endif
+        Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .EKEventStoreChanged) {
+                guard let self else { return }
+                await self.refreshReminders()
+            }
+        }
         Task { [weak self] in
             await self?.reloadPermissions()
             while !Task.isCancelled {
@@ -184,6 +240,19 @@ final class TimeManager: ObservableObject {
         queueReports(for: ranges, in: &next)
         guard saveLog(next) else { return false }
         status = "已保存计划时段"
+        retryChangedReports()
+        exportScheduledReports()
+        return true
+    }
+
+    func deletePlan(_ plan: WorkPlan) -> Bool {
+        guard let current = plans.first(where: { $0.id == plan.id }) else { return true }
+        var next = log
+        next.plans = plans.filter { $0.id != plan.id }
+        queueReports(for: [Activity(title: current.title, category: current.category,
+                                    start: current.start, end: current.end)], in: &next)
+        guard saveLog(next) else { return false }
+        status = "已删除计划时段"
         retryChangedReports()
         exportScheduledReports()
         return true
@@ -589,6 +658,21 @@ final class TimeManager: ObservableObject {
         .sorted { $0.startDate < $1.startDate }
     }
 
+    func deleteEvent(_ event: EKEvent) {
+        guard hasCalendarAccess, event.calendar?.allowsContentModifications == true,
+              Activity.calendarID(from: event.notes) == nil else {
+            problem = "无法删除该日程。请检查日历访问权限。"
+            return
+        }
+        do {
+            try store.remove(event, span: .thisEvent, commit: true)
+            refreshTodayEvents()
+            status = "已删除日历日程"
+        } catch {
+            problem = "无法删除日历日程。\(error.localizedDescription)"
+        }
+    }
+
     private func calendarSource() -> EKSource? {
         if !sourceSelection.isEmpty {
             return availableSources.first { $0.sourceIdentifier == sourceSelection }
@@ -689,43 +773,69 @@ final class TimeManager: ObservableObject {
     }
 
     private func refreshReminders() async {
+        reminderFetchVersion += 1
+        let version = reminderFetchVersion
         guard remindersAccess == .fullAccess else {
-            dueReminders = []
+            reminders = []
+            reminderLists = []
             return
         }
-        // The callback receives the EventKit objects on EventKit's queue.
-        let tomorrow = ReviewPeriod.day.interval(at: .now).end
-        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: tomorrow, calendars: nil)
-        dueReminders = await withCheckedContinuation { continuation in
+        reminderLists = store.calendars(for: .reminder).sorted {
+            $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+        let predicate = store.predicateForReminders(in: nil)
+        let open: [EKReminder] = await withCheckedContinuation { continuation in
             store.fetchReminders(matching: predicate) { items in
-                continuation.resume(returning: items ?? [])
+                continuation.resume(returning: (items ?? []).filter { !$0.isCompleted })
             }
         }
-        dueReminders.sort {
-            ($0.dueDateComponents?.date ?? .distantFuture) < ($1.dueDateComponents?.date ?? .distantFuture)
+        guard version == reminderFetchVersion else { return }
+        reminders = open.map(ReminderEntry.init).sorted {
+            let first = $0.due ?? .distantFuture
+            let second = $1.due ?? .distantFuture
+            if first != second { return first < second }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
         }
     }
 
-    func addReminder(title: String, due: Date, notes: String = "") {
+    @discardableResult
+    func addReminder(title: String, due: Date?, notes: String = "", listID: String = "") -> Bool {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, remindersAccess == .fullAccess else { return }
-        guard let calendar = store.defaultCalendarForNewReminders() else {
-            problem = "请先在提醒事项中选择一个默认列表。"
-            return
+        guard !text.isEmpty else { return false }
+        guard remindersAccess == .fullAccess else {
+            problem = "请先连接苹果提醒事项。"
+            return false
+        }
+        let destination = listID.isEmpty ? store.defaultCalendarForNewReminders() : store.calendar(withIdentifier: listID)
+        guard let destination, destination.allowedEntityTypes.contains(.reminder),
+              destination.allowsContentModifications else {
+            problem = "请选择一个可写入的苹果提醒事项列表。"
+            return false
         }
         let reminder = EKReminder(eventStore: store)
-        reminder.calendar = calendar
+        reminder.calendar = destination
         reminder.title = text
         let details = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !details.isEmpty { reminder.notes = details }
-        reminder.dueDateComponents = localCalendar.dateComponents(in: localCalendar.timeZone, from: due)
-        reminder.addAlarm(EKAlarm(absoluteDate: due))
+        if let due {
+            var components = localCalendar.dateComponents([.year, .month, .day, .hour, .minute], from: due)
+            components.calendar = localCalendar
+            components.timeZone = localCalendar.timeZone
+            #if os(iOS)
+            reminder.startDateComponents = components
+            #endif
+            reminder.dueDateComponents = components
+            reminder.addAlarm(EKAlarm(absoluteDate: components.date ?? due))
+        }
         do {
             try store.save(reminder, commit: true)
-            status = "已添加提醒事项"
+            defaults.set(listID, forKey: "lastReminderList")
+            status = "已加入苹果提醒事项 · \(destination.title)"
             Task { await refreshReminders() }
+            return true
         } catch {
             problem = "无法添加提醒事项。\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -734,10 +844,30 @@ final class TimeManager: ObservableObject {
         reminder.isCompleted = true
         do {
             try store.save(reminder, commit: true)
-            dueReminders.removeAll { $0.calendarItemIdentifier == reminder.calendarItemIdentifier }
+            reminderFetchVersion += 1
+            reminders.removeAll { $0.id == reminder.calendarItemIdentifier }
+            Task { await refreshReminders() }
         } catch {
             reminder.isCompleted = wasCompleted
             problem = "无法完成提醒事项。\(error.localizedDescription)"
+        }
+    }
+
+    func deleteReminder(_ entry: ReminderEntry) {
+        guard remindersAccess == .fullAccess else {
+            problem = "请先连接苹果提醒事项。"
+            return
+        }
+        do {
+            if let reminder = store.calendarItem(withIdentifier: entry.id) as? EKReminder {
+                try store.remove(reminder, commit: true)
+            }
+            reminderFetchVersion += 1
+            reminders.removeAll { $0.id == entry.id }
+            status = "已删除提醒事项"
+            Task { await refreshReminders() }
+        } catch {
+            problem = "无法删除提醒事项。\(error.localizedDescription)"
         }
     }
 
@@ -757,6 +887,17 @@ final class TimeManager: ObservableObject {
     }
 
     #if os(macOS)
+    func exportSelection(_ period: ReviewPeriod, date: Date, filter: ReviewFilter) {
+        do {
+            let url = try ReviewWriter.writeSelection(period, date: date, records: log.records, plans: plans,
+                                                      filter: filter, directory: reviewDirectory)
+            status = "已导出当前视图"
+            openReview(url)
+        } catch {
+            problem = "无法写入专题复盘。\(error.localizedDescription)"
+        }
+    }
+
     func chooseReviewDirectory() {
         let panel = NSOpenPanel()
         panel.title = "选择复盘保存文件夹"

@@ -259,14 +259,36 @@ struct WorkPlan: Identifiable, Codable {
     var category: ActivityCategory
     var start: Date
     var end: Date
+}
 
-    func actual(in window: DateInterval, records: [Activity]) -> [(record: Activity, seconds: TimeInterval)] {
-        guard let slice = FocusSpan(start: start, end: end).clipped(to: window) else { return [] }
-        let time = DateInterval(start: slice.start, end: slice.end)
-        return records.sorted { $0.start < $1.start }.compactMap { record in
-            let duration = record.planID == id ? record.duration(in: window) : record.duration(in: time)
-            return duration > 0 ? (record, duration) : nil
+enum ReminderScope: String, CaseIterable, Identifiable {
+    case todayAndUndated = "今日、逾期和无日期"
+    case due = "今日和逾期"
+    case undated = "仅无日期"
+    case all = "全部未完成"
+
+    var id: Self { self }
+
+    func includes(due date: Date?, before nextDay: Date) -> Bool {
+        switch self {
+        case .todayAndUndated: return date.map { $0 < nextDay } ?? true
+        case .due: return date.map { $0 < nextDay } ?? false
+        case .undated: return date == nil
+        case .all: return true
         }
+    }
+}
+
+enum ReminderLabels {
+    private static let hashtag = #/(?:^|[^\p{L}\p{N}_])#([\p{L}\p{N}_-]+)/#
+    private static let titlePrefix = #/^([\p{L}\p{N}_-]{1,12})[:：]/#
+
+    static func read(title: String, notes: String) -> Set<String> {
+        var labels = Set((title + "\n" + notes).matches(of: hashtag).map { String($0.output.1).lowercased() })
+        if let prefix = title.firstMatch(of: titlePrefix) {
+            labels.insert(String(prefix.output.1).lowercased())
+        }
+        return labels
     }
 }
 
@@ -369,43 +391,153 @@ struct CategoryDuration: Identifiable {
     var id: ActivityCategory { category }
 }
 
+struct ReviewFilter {
+    var categories: Set<ActivityCategory>? = nil
+    var notesOnly = false
+
+    var isActive: Bool { categories != nil || notesOnly }
+
+    func includes(_ record: Activity) -> Bool {
+        guard categories?.contains(record.category) ?? true else { return false }
+        return !notesOnly || !(record.reflection ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+struct ReviewDay: Identifiable {
+    let date: Date
+    let categories: [CategoryDuration]
+    var total: TimeInterval { categories.reduce(0) { $0 + $1.seconds } }
+    var id: Date { date }
+}
+
+struct ReviewPlanComparison: Identifiable {
+    struct Entry: Identifiable {
+        let record: Activity
+        let seconds: TimeInterval
+        var id: UUID { record.id }
+    }
+
+    let plan: WorkPlan
+    let window: DateInterval
+    let linked: [Entry]
+    let other: [Entry]
+
+    var id: UUID { plan.id }
+    var actual: TimeInterval { linked.reduce(0) { $0 + $1.seconds } }
+    var difference: String {
+        let delta = actual - window.duration
+        if linked.isEmpty { return "暂无关联计时" }
+        if abs(delta) < 1 { return "与计划一致" }
+        return "\(delta > 0 ? "多用" : "少用") \(durationText(abs(delta)))"
+    }
+}
+
 struct ReviewSummary {
     let interval: DateInterval
     let records: [Activity]
     let categories: [CategoryDuration]
+    private let spansByRecord: [UUID: [FocusSpan]]
+    private let filter: ReviewFilter
 
-    init(period: ReviewPeriod, date: Date, records: [Activity]) {
+    init(period: ReviewPeriod, date: Date, records: [Activity], filter: ReviewFilter = ReviewFilter()) {
         let window = period.interval(at: date)
         interval = window
+        self.filter = filter
         let ordered = records.filter { $0.duration(in: window) > 0 }
             .sorted {
                 if $0.start != $1.start { return $0.start < $1.start }
                 return $0.id.uuidString < $1.id.uuidString
             }
-        self.records = ordered
-
-        // A time slice shared by two devices is assigned to the earlier recording.
-        var totals: [ActivityCategory: TimeInterval] = [:]
+        let included = ordered.filter(filter.includes)
+        self.records = included
+        let visibleIDs = Set(included.map(\.id))
+        // Allocate overlaps before applying filters or splitting the period by day.
         var coveredUntil = window.start
         let slices = ordered.flatMap { record in
-            record.spans.compactMap { $0.clipped(to: window) }.map { (span: $0, record: record) }
+            record.spans.map { (span: $0, record: record) }
         }.sorted {
             if $0.span.start != $1.span.start { return $0.span.start < $1.span.start }
             if $0.record.start != $1.record.start { return $0.record.start < $1.record.start }
             return $0.record.id.uuidString < $1.record.id.uuidString
         }
+        var credited: [UUID: [FocusSpan]] = [:]
         for slice in slices {
             let start = max(slice.span.start, coveredUntil)
-            let end = slice.span.end
+            let end = min(slice.span.end, window.end)
             guard end > start else { continue }
-            totals[slice.record.category, default: 0] += end.timeIntervalSince(start)
             coveredUntil = end
+            if visibleIDs.contains(slice.record.id) {
+                credited[slice.record.id, default: []].append(FocusSpan(start: start, end: end))
+            }
         }
-        categories = totals.map { CategoryDuration(category: $0.key, seconds: $0.value) }
-            .sorted { $0.seconds == $1.seconds ? $0.category.name < $1.category.name : $0.seconds > $1.seconds }
+        spansByRecord = credited
+        categories = Self.breakdown(included, spans: credited, in: window)
     }
 
     var total: TimeInterval { categories.reduce(0) { $0 + $1.seconds } }
+
+    var days: [ReviewDay] {
+        var result: [ReviewDay] = []
+        var day = interval.start
+        while day < interval.end {
+            let window = ReviewPeriod.day.interval(at: day)
+            guard window.end > day else { break }
+            let breakdown = Self.breakdown(records, spans: spansByRecord, in: window)
+            result.append(ReviewDay(date: window.start, categories: breakdown))
+            day = window.end
+        }
+        return result
+    }
+
+    func duration(for record: Activity) -> TimeInterval {
+        (spansByRecord[record.id] ?? []).reduce(0) { $0 + $1.seconds }
+    }
+
+    func comparisons(with plans: [WorkPlan]) -> [ReviewPlanComparison] {
+        plans.sorted { $0.start < $1.start }.compactMap { plan in
+            guard filter.categories?.contains(plan.category) ?? true,
+                  let span = FocusSpan(start: plan.start, end: plan.end).clipped(to: interval) else { return nil }
+            let window = DateInterval(start: span.start, end: span.end)
+            var linked: [ReviewPlanComparison.Entry] = []
+            var other: [ReviewPlanComparison.Entry] = []
+            for record in records {
+                if record.planID == plan.id {
+                    linked.append(.init(record: record, seconds: duration(for: record)))
+                } else {
+                    let seconds = Self.duration(of: spansByRecord[record.id], in: window)
+                    if seconds > 0 { other.append(.init(record: record, seconds: seconds)) }
+                }
+            }
+            guard !filter.notesOnly || !linked.isEmpty || !other.isEmpty else { return nil }
+            return ReviewPlanComparison(plan: plan, window: window, linked: linked, other: other)
+        }
+    }
+
+    func unplannedRecords(in plans: [WorkPlan]) -> [Activity] {
+        let planIDs = Set(plans.map(\.id))
+        return records.filter { record in
+            !(record.planID.map(planIDs.contains) ?? false)
+        }
+    }
+
+    private static func duration(of spans: [FocusSpan]?, in window: DateInterval) -> TimeInterval {
+        (spans ?? []).compactMap { $0.clipped(to: window) }.reduce(0) { $0 + $1.seconds }
+    }
+
+    private static func breakdown(_ records: [Activity], spans: [UUID: [FocusSpan]],
+                                  in window: DateInterval) -> [CategoryDuration] {
+        var totals: [ActivityCategory: TimeInterval] = [:]
+        for record in records {
+            let seconds = duration(of: spans[record.id], in: window)
+            if seconds > 0 { totals[record.category, default: 0] += seconds }
+        }
+        return totals.map { CategoryDuration(category: $0.key, seconds: $0.value) }
+            .sorted {
+                if $0.seconds != $1.seconds { return $0.seconds > $1.seconds }
+                if $0.category.name != $1.category.name { return $0.category.name < $1.category.name }
+                return $0.category.rawValue < $1.category.rawValue
+            }
+    }
 }
 
 enum AppPaths {
@@ -459,7 +591,7 @@ enum ReviewWriter {
         let label = period.label(at: date)
         let title = "\(label) \(period.rawValue)复盘"
         let url = url(for: period, date: date, directory: directory)
-        let content = render(summary, period: period, plans: plans, records: records)
+        let content = render(summary, period: period, plans: plans)
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: url.path) {
@@ -488,6 +620,24 @@ enum ReviewWriter {
         return url
     }
 
+    static func writeSelection(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan],
+                               filter: ReviewFilter, directory: URL) throws -> URL {
+        let summary = ReviewSummary(period: period, date: date, records: records, filter: filter)
+        let title = "\(period.label(at: date)) \(period.rawValue)专题复盘"
+        let suffix = UUID().uuidString.prefix(8)
+        let stamp = calendarDate(.now, format: "yyyyMMdd-HHmmss")
+        let url = directory.appendingPathComponent("\(title) \(stamp)-\(suffix).md")
+        let categories = filter.categories.map { items in
+            items.isEmpty ? "未选类别" : items.map { plain($0.name) }.sorted().joined(separator: "、")
+        } ?? "全部类别"
+        let mode = filter.notesOnly ? " · 仅有心得" : ""
+        let content = render(summary, period: period, plans: plans, notesOnly: filter.notesOnly)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try "# \(title)\n\n范围：\(period.label(at: date)) · \(categories)\(mode)\n\n\(content)\n"
+            .write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
     private static func plain(_ text: String) -> String {
         text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
@@ -502,44 +652,60 @@ enum ReviewWriter {
         }
     }
 
-    private static func render(_ summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan], records: [Activity]) -> String {
+    private static func render(_ summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan],
+                               notesOnly: Bool = false) -> String {
         var lines = [
             startMarker, "## 实际时间记录", "",
             "共 \(summary.records.count) 段，累计 \(durationText(summary.total))。统计来自主动计时及补记。",
             ""
         ]
+        let counts = Dictionary(grouping: summary.records, by: \.category).mapValues { $0.count }
         for row in summary.categories {
             let share = Int((row.seconds / max(1, summary.total) * 100).rounded())
-            lines.append("- \(row.category.name)　\(durationText(row.seconds))（\(share)%）")
+            lines.append("- \(plain(row.category.name))　\(durationText(row.seconds))（\(share)%） · \(counts[row.category, default: 0]) 段")
         }
         if summary.records.isEmpty { lines.append("本期还没有计时记录。") }
-        let planned = plans.filter { $0.start < summary.interval.end && $0.end > summary.interval.start }
-            .sorted { $0.start < $1.start }
-        if !planned.isEmpty {
-            let format = period == .day ? "HH:mm" : "M-d HH:mm"
+        if period != .day, !summary.records.isEmpty {
+            lines += ["", "### 每日分类趋势", "", "| 日期 | 合计 | 各类别用时 |", "| --- | --- | --- |"]
+            for day in summary.days where day.total > 0 {
+                let categories = day.categories.map {
+                    "\(plain($0.category.name).replacingOccurrences(of: "|", with: "&#124;")) \(durationText($0.seconds))"
+                }.joined(separator: "、")
+                lines.append("| \(calendarDate(day.date)) | \(durationText(day.total)) | \(categories) |")
+            }
+        }
+        let comparisons = summary.comparisons(with: plans)
+        let format = period == .day ? "HH:mm" : "M-d HH:mm"
+        if !comparisons.isEmpty {
+            let actualLabel = notesOnly ? "有心得的关联计时" : "关联计时"
             lines += ["", "### 计划与实际", ""]
-            for plan in planned {
-                let start = max(plan.start, summary.interval.start)
-                let end = min(plan.end, summary.interval.end)
-                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(plan.title))　计划 \(durationText(end.timeIntervalSince(start)))")
-                let actual = plan.actual(in: summary.interval, records: records)
-                if actual.isEmpty { lines.append("  - 暂无实际计时") }
-                for item in actual {
-                    let kind = item.record.planID == plan.id ? "按此计划启动" : "时段内的其他活动"
-                    lines.append("  - \(kind)　\(plain(item.record.title))　\(durationText(item.seconds))")
+            for item in comparisons {
+                let start = calendarDate(item.window.start, format: format)
+                let end = calendarDate(item.window.end, format: format)
+                let difference = notesOnly ? "" : " · \(item.difference)"
+                lines.append("- \(start) 至 \(end)　\(plain(item.plan.category.name))　\(plain(item.plan.title)) · 计划 \(durationText(item.window.duration)) · \(actualLabel) \(durationText(item.actual))\(difference)")
+                for entry in item.linked {
+                    lines.append("  - 按此计划启动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
+                }
+                for entry in item.other {
+                    lines.append("  - 时段内的其他活动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
                 }
             }
         }
-        let timeline = period == .month ? summary.records.filter { $0.reflection != nil } : summary.records
-        if !timeline.isEmpty {
+
+        let unplanned = summary.unplannedRecords(in: plans)
+        if !unplanned.isEmpty {
+            let total = unplanned.reduce(0) { $0 + summary.duration(for: $1) }
+            lines += ["", "### 未关联计划", "", "\(unplanned.count) 段 · \(durationText(total))"]
+        }
+        if !summary.records.isEmpty {
+            let unplannedIDs = Set(unplanned.map(\.id))
             lines += ["", "### 时间轴", ""]
-            for record in timeline {
+            for record in summary.records {
                 let start = max(record.start, summary.interval.start)
                 let end = min(record.end, summary.interval.end)
-                let format = period == .day ? "HH:mm" : "M-d HH:mm"
-                let title = plain(record.title)
-                let actual = record.spans.count > 1 ? "　（实际计时 \(durationText(record.duration(in: summary.interval)))）" : ""
-                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(record.category.name)　\(title)\(actual)")
+                let link = unplannedIDs.contains(record.id) ? " · 未关联计划" : ""
+                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(record.category.name))　\(plain(record.title)) · \(durationText(summary.duration(for: record)))\(link)")
                 if let note = record.reflection, !note.isEmpty {
                     lines += ["", "  > **执行心得**", "  >"] + reflectionQuote(note).map { "  " + $0 } + [""]
                 }
