@@ -56,6 +56,10 @@ final class TimeManager: ObservableObject {
     private let store = EKEventStore()
     private let defaults = UserDefaults.standard
     private let logURL: URL
+    #if os(macOS)
+    private let hadExistingLog: Bool
+    private var connectingCalendarServices = false
+    #endif
     private let notifications = UNUserNotificationCenter.current()
     private let notificationID = "nightly-review"
     private let foregroundNotifications = ForegroundNotificationDelegate()
@@ -74,12 +78,17 @@ final class TimeManager: ObservableObject {
         return (ActivityCategory.allCases + (log.customCategories ?? []) + used).filter { seen.insert($0).inserted }
     }
 
+    var syncReflectionsToCalendar: Bool { log.syncReflectionsToCalendar ?? false }
+
     var pendingCount: Int { log.records.filter { !$0.mirrored }.count }
     var hasCalendarAccess: Bool { calendarAccess == .fullAccess }
     var hasNotificationAccess: Bool { notificationAccess == .authorized || notificationAccess == .provisional }
 
     init() {
         logURL = AppPaths.log(defaults: .standard)
+        #if os(macOS)
+        hadExistingLog = FileManager.default.fileExists(atPath: logURL.path)
+        #endif
         _reviewDirectory = Published(initialValue: AppPaths.reports(defaults: .standard))
         selectedCategory = ActivityCategory(rawValue: defaults.string(forKey: "category") ?? "") ?? .research
         _autoExport = Published(initialValue: defaults.object(forKey: "autoExport") as? Bool ?? true)
@@ -336,19 +345,47 @@ final class TimeManager: ObservableObject {
         if calendarChanged {
             edited.revision = max(.now, (previous.revision ?? .distantPast).addingTimeInterval(0.001))
             edited.previousRanges = (previous.previousRanges ?? []) + [FocusSpan(start: previous.start, end: previous.end)]
-            edited.mirrored = false
         } else if edited.reflection == previous.reflection {
             return true
         }
+        return commitRecordEdit(edited, at: index, timingChanged: calendarChanged)
+    }
+
+    func saveReflection(_ reflection: String, for id: UUID) -> Bool {
+        guard let index = log.records.firstIndex(where: { $0.id == id }) else { return false }
+        var edited = log.records[index]
+        let text = normalizedReflection(reflection)
+        guard edited.reflection != text else { return true }
+        edited.reflection = text
+        return commitRecordEdit(edited, at: index, timingChanged: false)
+    }
+
+    private func commitRecordEdit(_ record: Activity, at index: Int, timingChanged: Bool) -> Bool {
+        let previous = log.records[index]
+        let shouldMirror = timingChanged || (syncReflectionsToCalendar && record.reflection != previous.reflection)
+        var edited = record
+        if shouldMirror { edited.mirrored = false }
         var next = log
         next.records[index] = edited
         queueReports(for: [previous, edited], in: &next)
         guard saveLog(next) else { return false }
-        status = calendarChanged ? "已更新计时记录" : "已保存执行心得"
-        if calendarChanged { mirrorPending() }
+        status = timingChanged ? "已更新计时记录" : "已保存执行心得"
+        if shouldMirror { mirrorPending() }
         retryChangedReports()
         exportScheduledReports()
         return true
+    }
+
+    func setReflectionCalendarSync(_ enabled: Bool) {
+        guard enabled != syncReflectionsToCalendar else { return }
+        var next = log
+        next.syncReflectionsToCalendar = enabled
+        for index in next.records.indices where next.records[index].reflection != nil {
+            next.records[index].mirrored = false
+        }
+        guard saveLog(next) else { return }
+        status = enabled ? "已开启日历备注同步" : "已关闭日历备注同步"
+        mirrorPending()
     }
 
     private func normalizedReflection(_ text: String) -> String? {
@@ -385,6 +422,41 @@ final class TimeManager: ObservableObject {
             return false
         }
     }
+
+    #if os(macOS)
+    func offerCalendarSetupOnce() -> Bool {
+        let key = "offeredCalendarSetup"
+        guard !defaults.bool(forKey: key) else { return false }
+        defaults.set(true, forKey: key)
+        return !hadExistingLog && (EKEventStore.authorizationStatus(for: .event) == .notDetermined
+                                    || EKEventStore.authorizationStatus(for: .reminder) == .notDetermined)
+    }
+
+    func connectCalendarServices() {
+        guard !connectingCalendarServices else { return }
+        connectingCalendarServices = true
+        Task {
+            defer { connectingCalendarServices = false }
+            var errors: [String] = []
+            if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+                do { _ = try await store.requestFullAccessToEvents() }
+                catch { errors.append("日历：\(error.localizedDescription)") }
+            }
+            if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
+                do { _ = try await store.requestFullAccessToReminders() }
+                catch { errors.append("提醒事项：\(error.localizedDescription)") }
+            }
+            await reloadPermissions()
+            if !errors.isEmpty {
+                problem = errors.joined(separator: "\n")
+            } else if hasCalendarAccess && remindersAccess == .fullAccess {
+                status = "已连接苹果日历和提醒事项"
+            } else {
+                status = "可以在设置中查看日历和提醒事项的连接状态"
+            }
+        }
+    }
+    #endif
 
     func requestCalendar() {
         Task {
@@ -505,21 +577,30 @@ final class TimeManager: ObservableObject {
     }
 
     private func refreshTodayEvents() {
-        let day = ReviewPeriod.day.interval(at: .now)
-        let predicate = store.predicateForEvents(withStart: day.start, end: day.end, calendars: nil)
-        plannedEvents = store.events(matching: predicate).filter {
+        plannedEvents = scheduledEvents(in: ReviewPeriod.day.interval(at: .now))
+    }
+
+    func scheduledEvents(in interval: DateInterval) -> [EKEvent] {
+        guard hasCalendarAccess else { return [] }
+        let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
+        return store.events(matching: predicate).filter {
             $0.status != .canceled && Activity.calendarID(from: $0.notes) == nil
         }
-            .sorted { $0.startDate < $1.startDate }
+        .sorted { $0.startDate < $1.startDate }
     }
 
     private func calendarSource() -> EKSource? {
         if !sourceSelection.isEmpty {
             return availableSources.first { $0.sourceIdentifier == sourceSelection }
         }
-        return availableSources.first {
+        let iCloud = availableSources.first {
             $0.sourceType == .calDAV && $0.title.localizedCaseInsensitiveCompare("iCloud") == .orderedSame
         }
+        #if os(macOS)
+        return iCloud ?? availableSources.first { $0.sourceType == .local }
+        #else
+        return iCloud
+        #endif
     }
 
     var destinationDescription: String {
@@ -599,9 +680,7 @@ final class TimeManager: ObservableObject {
             event.title = activity.title
             event.startDate = span.start
             event.endDate = span.end
-            let stamp = CalendarRecordStamp(index: index, count: activity.spans.count, revision: activity.revision)
-            event.notes = activity.spans.count == 1 && activity.revision == nil
-                ? activity.calendarMarker : activity.calendarMarker + "\n" + stamp.text
+            event.notes = activity.calendarNotes(for: index, includeReflection: syncReflectionsToCalendar)
             event.availability = .free
             try store.save(event, span: .thisEvent, commit: false)
         }

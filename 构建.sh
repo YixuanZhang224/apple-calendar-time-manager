@@ -36,6 +36,8 @@ for arch in "${architectures[@]}"; do
         "$project/源码/ActivityModel.swift" \
         "$project/源码/FocusReminder.swift" \
         "$project/源码/TimeManager.swift" \
+        "$project/源码/PlanningLayout.swift" \
+        "$project/源码/PlanningView.swift" \
         "$project/源码/CalendarTimeApp.swift" \
         -o "$binary"
     binaries+=("$binary")

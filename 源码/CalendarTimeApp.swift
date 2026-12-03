@@ -65,6 +65,7 @@ private struct TimerMenu: View {
 
 private enum Screen: String, CaseIterable, Identifiable {
     case today = "今日"
+    case planning = "规划"
     case review = "复盘"
     case settings = "设置"
 
@@ -74,10 +75,12 @@ private enum Screen: String, CaseIterable, Identifiable {
 private struct MainView: View {
     @ObservedObject var manager: TimeManager
     @State private var screen = Screen.today
+    @State private var showingCalendarSetup = false
     @State private var addingRecord = false
     @State private var addingReminder = false
     @State private var title = ""
     @State private var editingRecord: Activity?
+    @State private var editingReflection: UUID?
     @State private var editingPlan: WorkPlan?
     @State private var planDay = Date.now
     @State private var addingCategory = false
@@ -88,18 +91,28 @@ private struct MainView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
-            ScrollView {
-                Group {
-                    switch screen {
-                    case .today: today
-                    case .review: ReviewView(manager: manager) { editingRecord = $0 }
-                    case .settings: SettingsView(manager: manager)
+            if screen == .planning {
+                PlanningView(manager: manager, date: $planDay) { editingPlan = $0 }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Group {
+                            switch screen {
+                            case .today: today
+                            case .planning: EmptyView()
+                            case .review: ReviewView(manager: manager) { editingRecord = $0 }
+                            case .settings: SettingsView(manager: manager)
+                            }
+                        }
+                        .frame(maxWidth: 1050)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 30)
+                        .padding(.vertical, 24)
+                    }
+                    .onChange(of: editingReflection) { _, value in
+                        if let value { proxy.scrollTo(value, anchor: .center) }
                     }
                 }
-                .frame(maxWidth: 1050)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 30)
-                .padding(.vertical, 24)
             }
             if !manager.status.isEmpty || manager.pendingCount > 0 {
                 Divider()
@@ -128,6 +141,28 @@ private struct MainView: View {
             Button("好") { manager.problem = nil }
         } message: {
             Text(manager.problem ?? "")
+        }
+        .onAppear {
+            if manager.offerCalendarSetupOnce() { showingCalendarSetup = true }
+        }
+        .sheet(isPresented: $showingCalendarSetup) {
+            VStack(alignment: .leading, spacing: 13) {
+                Text("连接苹果日历和提醒事项").font(.headline)
+                Text("显示计划日程和到期提醒，并把计时记录写入分类日历。macOS 会分别请你确认日历与提醒事项的访问权限。")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("稍后") { showingCalendarSetup = false }.keyboardShortcut(.cancelAction)
+                    Button("连接") {
+                        showingCalendarSetup = false
+                        manager.connectCalendarServices()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+            .frame(width: 420)
         }
         .sheet(isPresented: $addingRecord) { PastRecordForm(manager: manager) }
         .sheet(isPresented: $addingReminder) { ReminderForm(manager: manager) }
@@ -165,7 +200,7 @@ private struct MainView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 238)
+            .frame(width: 288)
             .controlSize(.large)
         }
         .padding(.horizontal, 30)
@@ -193,19 +228,11 @@ private struct MainView: View {
         } addRecord: {
             addingRecord = true
         } writeReflection: { record in
-            editingRecord = record
+            editingReflection = record.id
         }
     }
 
     private var canStart: Bool { manager.active == nil && manager.focusBreak == nil }
-
-    private func newPlan() {
-        let now = Date.now
-        let start = localCalendar.isDate(planDay, inSameDayAs: now) ? now
-            : (localCalendar.date(bySettingHour: 9, minute: 0, second: 0, of: planDay) ?? planDay)
-        editingPlan = WorkPlan(title: "", category: manager.selectedCategory,
-                               start: start, end: start.addingTimeInterval(1800))
-    }
 
     private var planCard: some View {
         let day = ReviewPeriod.day.interval(at: planDay)
@@ -214,10 +241,10 @@ private struct MainView: View {
             HStack {
                 Text("计划时段").font(.headline)
                 Spacer()
-                Button("新增", systemImage: "plus") { newPlan() }
+                Button("打开规划", systemImage: "calendar") { screen = .planning }
             }
             HStack(spacing: 8) {
-                DatePicker("计划日期", selection: $planDay, displayedComponents: .date).labelsHidden()
+                PlanningDatePicker(label: "计划日期", selection: $planDay)
                 Button("今天") { planDay = .now }.buttonStyle(.borderless)
             }
             ForEach(plans) { plan in
@@ -332,7 +359,9 @@ private struct MainView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(summary.records) { record in
-                    ActivityRow(record: record, interval: summary.interval) { editingRecord = record }
+                    ActivityRow(manager: manager, record: record, interval: summary.interval,
+                                editingReflection: $editingReflection) { editingRecord = record }
+                        .id(record.id)
                 }
             }
         }
@@ -488,25 +517,82 @@ private struct FocusCard: View {
 }
 
 private struct ActivityRow: View {
+    @ObservedObject var manager: TimeManager
     let record: Activity
     let interval: DateInterval
+    @Binding var editingReflection: UUID?
     let edit: () -> Void
+    @State private var draft = ""
+    @FocusState private var reflectionFocused: Bool
+
+    private var isEditing: Bool { editingReflection == record.id }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            CategoryDot(category: record.category)
-            Text(calendarDate(max(record.start, interval.start), format: "HH:mm"))
-                .monospacedDigit().foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(record.title)
-                Text(record.category.name).font(.caption).foregroundStyle(.secondary)
+        let start = calendarDate(max(record.start, interval.start), format: "HH:mm")
+        let end = calendarDate(min(record.end, interval.end), format: "HH:mm")
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                CategoryDot(category: record.category)
+                Text("\(start)–\(end)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(record.title)
+                    Text(record.category.name).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Text(durationText(record.duration(in: interval)))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Button(action: edit) { Image(systemName: "pencil") }
+                    .buttonStyle(.borderless).accessibilityLabel("编辑记录 \(record.title)")
             }
-            Spacer()
-            Text(durationText(record.duration(in: interval)))
-                .monospacedDigit().foregroundStyle(.secondary)
-            Button(action: edit) { Image(systemName: "pencil") }
-                .buttonStyle(.borderless).accessibilityLabel("编辑记录 \(record.title)")
+            Group {
+                if isEditing { reflectionEditor }
+                else if let reflection = record.reflection { reflectionCard(reflection) }
+                else {
+                    Button("写心得", systemImage: "square.and.pencil") { editingReflection = record.id }
+                        .font(.caption).buttonStyle(.borderless)
+                        .accessibilityLabel("写心得 \(record.title)")
+                }
+            }
+            .padding(.leading, 16)
         }
+        .onChange(of: isEditing, initial: true) { _, editing in
+            if editing { draft = record.reflection ?? "" }
+        }
+    }
+
+    private var reflectionEditor: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("执行心得").font(.caption.weight(.semibold))
+            TextEditor(text: $draft)
+                .font(.callout).frame(height: 85)
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+                .focused($reflectionFocused)
+                .accessibilityLabel("执行心得 \(record.title)")
+                .onAppear { reflectionFocused = true }
+            HStack {
+                Spacer()
+                Button("取消") { editingReflection = nil }
+                Button("保存心得") {
+                    if manager.saveReflection(draft, for: record.id) { editingReflection = nil }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private func reflectionCard(_ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("执行心得").font(.caption.weight(.semibold))
+                Spacer()
+                Button { editingReflection = record.id } label: { Image(systemName: "pencil") }
+                    .buttonStyle(.borderless).accessibilityLabel("编辑心得 \(record.title)")
+            }
+            Text(note).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -524,6 +610,7 @@ private struct ReviewView: View {
     let edit: (Activity) -> Void
     @State private var period = ReviewPeriod.day
     @State private var date = Date.now
+    @State private var editingReflection: UUID?
 
     var body: some View {
         let summary = ReviewSummary(period: period, date: date, records: manager.log.records)
@@ -581,37 +668,21 @@ private struct ReviewView: View {
             } else {
                 distribution(summary)
                 if period != .day { trend(summary) }
-                if period != .month {
+                let timeline = period == .month ? summary.records.filter { $0.reflection != nil } : summary.records
+                if !timeline.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("时间轴").font(.headline)
-                        ForEach(summary.records) { record in
-                            if period == .week {
+                        ForEach(timeline) { record in
+                            if period != .day {
                                 Text(calendarDate(record.start, format: "M 月 d 日"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
-                            ActivityRow(record: record, interval: summary.interval) { edit(record) }
+                            ActivityRow(manager: manager, record: record, interval: summary.interval,
+                                        editingReflection: $editingReflection) { edit(record) }
                         }
                     }
                     .padding(16)
                     .cardBackground()
-                }
-                let reflected = summary.records.filter { $0.reflection != nil }
-                if !reflected.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("执行心得").font(.headline)
-                        ForEach(reflected) { record in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text(record.title).font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Button { edit(record) } label: { Image(systemName: "pencil") }
-                                        .buttonStyle(.borderless).accessibilityLabel("编辑心得 \(record.title)")
-                                }
-                                Text(record.reflection ?? "").foregroundStyle(.secondary).textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .padding(16).cardBackground()
                 }
             }
         }
@@ -690,7 +761,7 @@ private struct SettingsView: View {
                 Text("苹果日历").font(.headline)
                 if manager.hasCalendarAccess {
                     Picker("计时同步账户", selection: $manager.sourceSelection) {
-                        Text("自动选择 iCloud").tag("")
+                        Text("自动选择 iCloud 或本机").tag("")
                         ForEach(manager.availableSources, id: \.sourceIdentifier) { source in
                             Text(source.title).tag(source.sourceIdentifier)
                         }
@@ -702,6 +773,12 @@ private struct SettingsView: View {
                 }
                 Text(manager.destinationDescription)
                     .foregroundStyle(.secondary)
+                Toggle("将执行心得同步到日历备注", isOn: Binding(
+                    get: { manager.syncReflectionsToCalendar },
+                    set: { manager.setReflectionCalendarSync($0) }
+                ))
+                Text("开启后，执行心得会写入对应事件的备注。所选日历的共享权限同样适用于备注。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if manager.remindersAccess != .fullAccess {
                     Button("连接提醒事项") { manager.requestReminders() }
                 }
@@ -831,6 +908,97 @@ private struct PastRecordForm: View {
     }
 }
 
+struct PlanningDatePicker: View {
+    let label: String
+    @Binding var selection: Date
+    @State private var showingCalendar = false
+    @State private var input = ""
+    @State private var invalidDate = false
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                TextField(label, text: $input, prompt: Text("YYYY-MM-DD"))
+                    .textFieldStyle(.plain)
+                    .font(.callout.monospacedDigit())
+                    .focused($editing)
+                    .padding(.leading, 8)
+                    .help("输入日期后按回车，例如 2026-12-03")
+                    .accessibilityHint("输入日期后按回车")
+                    .onSubmit(applyDate)
+                    .onChange(of: input) { _, _ in invalidDate = false }
+                    .onExitCommand {
+                        resetInput()
+                        editing = false
+                    }
+
+                Button {
+                    showingCalendar.toggle()
+                } label: {
+                    Image(systemName: "calendar")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 29, height: 25)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("打开月历")
+                .accessibilityLabel("打开月历")
+                .popover(isPresented: $showingCalendar, arrowEdge: .bottom) {
+                    DatePicker(label, selection: $selection, displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                        .labelsHidden()
+                        .frame(width: 268)
+                        .padding(12)
+                }
+            }
+            .frame(width: 184, height: 27)
+            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(invalidDate ? Color.red : Color.secondary.opacity(0.30))
+                    .allowsHitTesting(false)
+            }
+            if invalidDate {
+                Text("请输入有效日期，如 2026-12-03。")
+                    .font(.caption2).foregroundStyle(.red)
+            }
+        }
+        .onChange(of: selection, initial: true) { _, _ in
+            resetInput()
+            showingCalendar = false
+        }
+        .onChange(of: editing) { _, active in
+            if !active { resetInput() }
+        }
+    }
+
+    private func resetInput() {
+        input = calendarDate(selection, format: "yyyy 年 M 月 d 日")
+        invalidDate = false
+    }
+
+    private func applyDate() {
+        let normalized = input.filter { !$0.isWhitespace }.replacingOccurrences(of: "日", with: "")
+        let fields = normalized.split(omittingEmptySubsequences: false) { "-/.年月".contains($0) }
+        guard fields.count == 3, fields[0].count == 4,
+              let year = Int(fields[0]), year > 0, let month = Int(fields[1]), (1...12).contains(month),
+              let day = Int(fields[2]), (1...31).contains(day),
+              let candidate = localCalendar.date(from: DateComponents(year: year, month: month, day: day)) else {
+            invalidDate = true
+            return
+        }
+        let actual = localCalendar.dateComponents([.year, .month, .day], from: candidate)
+        guard actual.year == year, actual.month == month, actual.day == day else {
+            invalidDate = true
+            return
+        }
+        selection = candidate
+        resetInput()
+        editing = false
+    }
+}
+
 private struct PlanForm: View {
     @ObservedObject var manager: TimeManager
     @Environment(\.dismiss) private var dismiss
@@ -838,7 +1006,7 @@ private struct PlanForm: View {
 
     var body: some View {
         Form {
-            TextField("这段时间打算做什么？", text: $plan.title)
+            TextField("计划名称", text: $plan.title)
             Picker("分类", selection: $plan.category) {
                 ForEach(manager.categories) { Text($0.name).tag($0) }
             }

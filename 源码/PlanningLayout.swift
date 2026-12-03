@@ -1,0 +1,130 @@
+import Foundation
+
+struct PlanningDay: Identifiable, Equatable {
+    static let snap = 15.0
+    static let defaultDuration = 30.0 * 60
+
+    let interval: DateInterval
+    var id: Date { interval.start }
+
+    init(at date: Date) {
+        interval = ReviewPeriod.day.interval(at: date)
+    }
+
+    static func week(at date: Date) -> [Self] {
+        let start = ReviewPeriod.week.interval(at: date).start
+        return (0..<7).compactMap { offset in
+            localCalendar.date(byAdding: .day, value: offset, to: start).map { Self(at: $0) }
+        }
+    }
+
+    func minute(at date: Date) -> Double { date.timeIntervalSince(interval.start) / 60 }
+
+    func window(for hours: Range<Int>) -> DateInterval {
+        DateInterval(start: date(at: Double(hours.lowerBound * 60)),
+                     end: date(at: Double(hours.upperBound * 60)))
+    }
+
+    func clipped(_ range: DateInterval, hours: Range<Int> = 0..<24) -> DateInterval? {
+        let visible = window(for: hours)
+        let start = max(range.start, visible.start)
+        let end = min(range.end, visible.end)
+        return start < end ? DateInterval(start: start, end: end) : nil
+    }
+
+    func selection(from first: Double, to last: Double, hours: Range<Int> = 0..<24) -> DateInterval {
+        let lower = snapped(min(first, last), hours: hours)
+        let upper = snapped(max(first, last), hours: hours)
+        if upper == lower {
+            return slot(at: lower, duration: Self.snap * 60, hours: hours)
+        }
+        return DateInterval(start: date(at: lower), end: date(at: upper))
+    }
+
+    func slot(at minute: Double, duration: TimeInterval = Self.defaultDuration,
+              hours: Range<Int> = 0..<24) -> DateInterval {
+        let visible = window(for: hours)
+        let duration = min(duration, visible.duration)
+        let start = min(date(at: snapped(minute, hours: hours)), visible.end.addingTimeInterval(-duration))
+        return DateInterval(start: start, duration: duration)
+    }
+
+    func moving(_ range: DateInterval, from source: Self, offset: Double) -> DateInterval {
+        let change = (offset / Self.snap).rounded() * Self.snap
+        let proposed = interval.start.addingTimeInterval((source.minute(at: range.start) + change) * 60)
+        if range.start >= source.interval.start, range.end <= source.interval.end, range.duration <= interval.duration {
+            let start = min(max(proposed, interval.start), interval.end.addingTimeInterval(-range.duration))
+            return DateInterval(start: start, duration: range.duration)
+        }
+        // Keep the full interval when a block continues across midnight.
+        return DateInterval(start: proposed, duration: range.duration)
+    }
+
+    func resizing(_ range: DateInterval, edge: PlanningEdge, to minute: Double,
+                  hours: Range<Int> = 0..<24) -> DateInterval {
+        let proposed = date(at: snapped(minute, hours: hours))
+        let minimum = min(range.duration, Self.snap * 60)
+        switch edge {
+        case .start:
+            let start = min(proposed, range.end.addingTimeInterval(-minimum))
+            return DateInterval(start: start, end: range.end)
+        case .end:
+            let end = max(proposed, range.start.addingTimeInterval(minimum))
+            return DateInterval(start: range.start, end: end)
+        }
+    }
+
+    private func snapped(_ minute: Double, hours: Range<Int>) -> Double {
+        min(max((minute / Self.snap).rounded() * Self.snap, Double(hours.lowerBound * 60)),
+            Double(hours.upperBound * 60))
+    }
+
+    private func date(at minute: Double) -> Date { interval.start.addingTimeInterval(minute * 60) }
+}
+
+enum PlanningEdge { case start, end }
+
+struct PlanningPlacement<Entry: Identifiable>: Identifiable {
+    let entry: Entry
+    let interval: DateInterval
+    let column: Int
+    let columns: Int
+    var id: Entry.ID { entry.id }
+
+    static func layout(_ entries: [Entry], on day: PlanningDay, hours: Range<Int> = 0..<24,
+                       interval: (Entry) -> DateInterval) -> [Self] {
+        var slices: [(entry: Entry, interval: DateInterval)] = []
+        for entry in entries {
+            if let visible = day.clipped(interval(entry), hours: hours) { slices.append((entry, visible)) }
+        }
+        slices.sort {
+            if $0.interval.start == $1.interval.start { return $0.interval.end < $1.interval.end }
+            return $0.interval.start < $1.interval.start
+        }
+
+        var placements: [Self] = []
+        var group: [(entry: Entry, interval: DateInterval, column: Int)] = []
+        var columnEnds: [Date] = []
+
+        func flush() {
+            placements.append(contentsOf: group.map {
+                Self(entry: $0.entry, interval: $0.interval, column: $0.column, columns: columnEnds.count)
+            })
+            group.removeAll(keepingCapacity: true)
+            columnEnds.removeAll(keepingCapacity: true)
+        }
+
+        for slice in slices {
+            if columnEnds.allSatisfy({ $0 <= slice.interval.start }) { flush() }
+            let column = columnEnds.firstIndex { $0 <= slice.interval.start } ?? columnEnds.count
+            if column == columnEnds.count {
+                columnEnds.append(slice.interval.end)
+            } else {
+                columnEnds[column] = slice.interval.end
+            }
+            group.append((slice.entry, slice.interval, column))
+        }
+        flush()
+        return placements
+    }
+}

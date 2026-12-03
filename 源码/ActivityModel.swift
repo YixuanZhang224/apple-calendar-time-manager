@@ -205,6 +205,15 @@ struct Activity: Identifiable, Codable {
 
     var calendarMarker: String { "计时记录 ID \(id.uuidString)" }
 
+    func calendarNotes(for segmentIndex: Int, includeReflection: Bool) -> String {
+        let note = includeReflection ? reflection : nil
+        guard spans.count > 1 || revision != nil || note != nil else { return calendarMarker }
+        let stamp = CalendarRecordStamp(index: segmentIndex, count: spans.count, revision: revision)
+        let metadata = calendarMarker + "\n" + stamp.text
+        guard let note, !note.isEmpty else { return metadata }
+        return metadata + "\n\n执行心得\n" + note
+    }
+
     static func calendarID(from notes: String?) -> UUID? {
         let prefix = "计时记录 ID "
         guard let notes, notes.hasPrefix(prefix) else { return nil }
@@ -275,6 +284,7 @@ struct ActivityLog: Codable {
     var focusBreak: FocusBreak?
     var plans: [WorkPlan]?
     var dirtyReports: [PendingReview]?
+    var syncReflectionsToCalendar: Bool?
 
     mutating func mergeCalendarRecords(_ incoming: [Activity]) -> Bool {
         var indices = Dictionary(records.enumerated().map { ($0.element.id, $0.offset) },
@@ -520,24 +530,19 @@ enum ReviewWriter {
                 }
             }
         }
-        if period != .month, !summary.records.isEmpty {
+        let timeline = period == .month ? summary.records.filter { $0.reflection != nil } : summary.records
+        if !timeline.isEmpty {
             lines += ["", "### 时间轴", ""]
-            for record in summary.records {
+            for record in timeline {
                 let start = max(record.start, summary.interval.start)
                 let end = min(record.end, summary.interval.end)
                 let format = period == .day ? "HH:mm" : "M-d HH:mm"
                 let title = plain(record.title)
                 let actual = record.spans.count > 1 ? "　（实际计时 \(durationText(record.duration(in: summary.interval)))）" : ""
                 lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(record.category.name)　\(title)\(actual)")
-            }
-        }
-        let reflected = summary.records.filter { $0.reflection?.isEmpty == false }
-        if !reflected.isEmpty {
-            lines += ["", "### 执行心得", ""]
-            for record in reflected {
-                guard let note = record.reflection else { continue }
-                let date = calendarDate(max(record.start, summary.interval.start), format: "M-d HH:mm")
-                lines += ["**\(date)　\(plain(record.title))**", ""] + reflectionQuote(note) + [""]
+                if let note = record.reflection, !note.isEmpty {
+                    lines += ["", "  > **执行心得**", "  >"] + reflectionQuote(note).map { "  " + $0 } + [""]
+                }
             }
         }
         return (lines + ["", endMarker]).joined(separator: "\n")
