@@ -1,0 +1,8 @@
+.DS_Store
+build/
+发布/
+数据/
+*.app
+*.zip
+*.xcuserstate
+xcuserdata/

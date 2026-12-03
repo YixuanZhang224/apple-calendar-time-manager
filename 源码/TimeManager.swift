@@ -1,0 +1,930 @@
+import CoreGraphics
+import EventKit
+import Foundation
+import SwiftUI
+import UserNotifications
+#if os(macOS)
+import AppKit
+import ServiceManagement
+#endif
+
+@MainActor
+final class TimeManager: ObservableObject {
+    @Published private(set) var log = ActivityLog()
+    @Published private(set) var plannedEvents: [EKEvent] = []
+    @Published private(set) var dueReminders: [EKReminder] = []
+    @Published private(set) var availableSources: [EKSource] = []
+    @Published private(set) var calendarAccess = EKEventStore.authorizationStatus(for: .event)
+    @Published private(set) var remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+    @Published private(set) var notificationAccess = UNAuthorizationStatus.notDetermined
+    #if os(macOS)
+    @Published private(set) var loginStatus = SMAppService.mainApp.status
+    #endif
+    @Published private(set) var status = ""
+    @Published var problem: String?
+    @Published var selectedCategory: ActivityCategory = .research
+    @Published var selectedPreset: FocusPreset? = .standard
+    @Published private(set) var timerNow = Date()
+    @Published private(set) var menuBarTitle = ""
+    @Published private(set) var latestFinishedID: UUID?
+    @Published private(set) var reviewDirectory = AppPaths.defaultReports
+    private var keepDeadlineNotificationUntil = Date.distantPast
+
+    @Published var autoExport = true {
+        didSet {
+            defaults.set(autoExport, forKey: "autoExport")
+            if autoExport { exportScheduledReports() }
+        }
+    }
+
+    @Published var focusRemindersEnabled = true {
+        didSet {
+            defaults.set(focusRemindersEnabled, forKey: "focusRemindersEnabled")
+            updateFocusReminders()
+        }
+    }
+
+    @Published var sourceSelection = "" {
+        didSet {
+            defaults.set(sourceSelection, forKey: "calendarSource")
+            if hasCalendarAccess { refreshCalendarStatus(includeHistory: true) }
+        }
+    }
+
+    @Published private(set) var reviewTime = Date()
+
+    private let store = EKEventStore()
+    private let defaults = UserDefaults.standard
+    private let logURL: URL
+    private let notifications = UNUserNotificationCenter.current()
+    private let notificationID = "nightly-review"
+    private let foregroundNotifications = ForegroundNotificationDelegate()
+    private let focusReminders = FocusReminderScheduler()
+    private var canWriteLog = true
+    private var reportStamps: [String: Int] = [:]
+    private var nextHistoryRefresh = Date.distantPast
+
+    var active: ActiveActivity? { log.active }
+    var focusBreak: FocusBreak? { log.focusBreak }
+    var roundNumber: Int { (log.completedRounds ?? 0) % 4 + 1 }
+    var plans: [WorkPlan] { (log.plans ?? []).sorted { $0.start < $1.start } }
+    var categories: [ActivityCategory] {
+        var seen = Set<ActivityCategory>()
+        let used = log.records.map(\.category) + plans.map(\.category) + [active?.category, selectedCategory].compactMap { $0 }
+        return (ActivityCategory.allCases + (log.customCategories ?? []) + used).filter { seen.insert($0).inserted }
+    }
+
+    var pendingCount: Int { log.records.filter { !$0.mirrored }.count }
+    var hasCalendarAccess: Bool { calendarAccess == .fullAccess }
+    var hasNotificationAccess: Bool { notificationAccess == .authorized || notificationAccess == .provisional }
+
+    init() {
+        logURL = AppPaths.log(defaults: .standard)
+        _reviewDirectory = Published(initialValue: AppPaths.reports(defaults: .standard))
+        selectedCategory = ActivityCategory(rawValue: defaults.string(forKey: "category") ?? "") ?? .research
+        _autoExport = Published(initialValue: defaults.object(forKey: "autoExport") as? Bool ?? true)
+        _focusRemindersEnabled = Published(initialValue: defaults.object(forKey: "focusRemindersEnabled") as? Bool ?? true)
+        notifications.delegate = foregroundNotifications
+        _sourceSelection = Published(initialValue: defaults.string(forKey: "calendarSource") ?? "")
+        let hour = defaults.object(forKey: "reviewHour") as? Int ?? 21
+        let minute = defaults.object(forKey: "reviewMinute") as? Int ?? 30
+        reviewTime = localCalendar.date(bySettingHour: hour, minute: minute, second: 0, of: .now) ?? .now
+
+        do {
+            let fileManager = FileManager.default
+            try fileManager.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fileManager.fileExists(atPath: logURL.path) {
+                log = try JSONDecoder().decode(ActivityLog.self, from: Data(contentsOf: logURL))
+            }
+        } catch {
+            canWriteLog = false
+            problem = "无法打开计时记录。原文件已保留。\(error.localizedDescription)"
+        }
+
+        #if os(macOS)
+        tickTimer()
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self else { return }
+                self.tickTimer()
+            }
+        }
+        #endif
+        Task { [weak self] in
+            await self?.reloadPermissions()
+            while !Task.isCancelled {
+                self?.retryChangedReports()
+                self?.exportScheduledReports()
+                try? await Task.sleep(for: .seconds(60))
+                self?.refreshCalendarStatus()
+                self?.remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+                await self?.refreshReminders()
+                await self?.refreshNotificationSettings()
+            }
+        }
+    }
+
+    func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil, planID: UUID? = nil) {
+        guard active == nil, focusBreak == nil else { return }
+        let now = Date.now
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = log
+        next.active = ActiveActivity(title: text.isEmpty ? category.name : text, category: category,
+                                     start: now, planID: planID, preset: preset)
+        if saveLog(next) {
+            selectedCategory = category
+            defaults.set(category.rawValue, forKey: "category")
+            status = "已开始计时"
+            tickTimer()
+            updateFocusReminders()
+        }
+    }
+
+    func addCategory(_ name: String) -> ActivityCategory? {
+        guard let category = ActivityCategory(customName: name) else {
+            problem = "分类名称须为 1 到 24 个字，并且写在同一行。"
+            return nil
+        }
+        if let existing = categories.first(where: { $0.name.localizedCaseInsensitiveCompare(category.name) == .orderedSame }) {
+            selectedCategory = existing
+            return existing
+        }
+        var next = log
+        next.customCategories = (next.customCategories ?? []) + [category]
+        guard saveLog(next) else { return nil }
+        selectedCategory = category
+        defaults.set(category.rawValue, forKey: "category")
+        return category
+    }
+
+    func savePlan(_ plan: WorkPlan) -> Bool {
+        guard plan.end > plan.start, !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            problem = "请填写工作内容，并选择有效的计划时段。"
+            return false
+        }
+        var next = log
+        var updated = plans
+        let previous = updated.first { $0.id == plan.id }
+        updated.removeAll { $0.id == plan.id }
+        updated.append(plan)
+        next.plans = updated
+        let ranges = [plan, previous].compactMap { $0 }.map {
+            Activity(title: $0.title, category: $0.category, start: $0.start, end: $0.end)
+        }
+        queueReports(for: ranges, in: &next)
+        guard saveLog(next) else { return false }
+        status = "已保存计划时段"
+        retryChangedReports()
+        exportScheduledReports()
+        return true
+    }
+
+    func tickTimer() {
+        let now = Date.now
+        if active != nil || focusBreak != nil {
+            if Int(timerNow.timeIntervalSinceReferenceDate) != Int(now.timeIntervalSinceReferenceDate) { timerNow = now }
+            if let active, let preset = active.preset,
+               let end = active.timer.deadline(for: preset.target), end <= now {
+                finish(at: end, completed: preset)
+            } else if let rest = focusBreak, let end = rest.clock?.deadline(for: rest.target), end <= now {
+                skipBreak(completed: true)
+            }
+        }
+        var label = ""
+        if let active {
+            let title = Self.menuTitle(active.title)
+            let elapsed = active.timer.elapsed(at: now)
+            let remaining = active.preset.map { $0.target - elapsed }
+            let pause = active.timer.runningSince == nil ? "暂停 " : ""
+            label = "\(title) · \(pause)\(remaining == nil ? "" : "剩余 ")\(focusTimeText(remaining ?? elapsed, countdown: remaining != nil))"
+        } else if let rest = focusBreak, let clock = rest.clock {
+            let pause = clock.runningSince == nil ? "暂停 " : ""
+            label = "休息 · \(pause)剩余 \(focusTimeText(rest.target - clock.elapsed(at: now), countdown: true))"
+        }
+        if menuBarTitle != label { menuBarTitle = label }
+    }
+
+    private static func menuTitle(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return line.count > 12 ? String(line.prefix(12)) + "…" : line
+    }
+
+    func togglePause() {
+        tickTimer()
+        let now = Date.now
+        var next = log
+        if var active = next.active {
+            var clock = active.timer
+            clock.toggle(at: now)
+            active.clock = clock
+            next.active = active
+        } else if var rest = next.focusBreak, var clock = rest.clock {
+            clock.toggle(at: now)
+            rest.clock = clock
+            next.focusBreak = rest
+        } else { return }
+        if saveLog(next) {
+            timerNow = now
+            tickTimer()
+            updateFocusReminders()
+        }
+    }
+
+    func startBreak() {
+        guard var rest = focusBreak, rest.clock == nil else { return }
+        rest.clock = FocusClock(runningSince: .now)
+        var next = log
+        next.focusBreak = rest
+        if saveLog(next) {
+            timerNow = .now
+            tickTimer()
+            updateFocusReminders()
+        }
+    }
+
+    func skipBreak(completed: Bool = false) {
+        guard focusBreak != nil else { return }
+        var next = log
+        next.focusBreak = nil
+        guard saveLog(next) else { return }
+        if completed { keepDeadlineNotificationUntil = .now.addingTimeInterval(2) }
+        status = completed ? "休息结束" : "已跳过休息"
+        if !completed { tickTimer() }
+        updateFocusReminders()
+    }
+
+    func finish() {
+        guard let active else { return }
+        if let preset = active.preset, let deadline = active.timer.deadline(for: preset.target), deadline <= .now {
+            finish(at: deadline, completed: preset)
+        } else {
+            finish(at: .now, completed: nil)
+        }
+        tickTimer()
+    }
+
+    private func finish(at end: Date, completed: FocusPreset?) {
+        guard let current = active else { return }
+        let spans = current.timer.recordedSpans(until: end)
+        var next = log
+        next.active = nil
+        if let completed {
+            let rounds = (next.completedRounds ?? 0) + 1
+            next.completedRounds = rounds
+            next.focusBreak = FocusBreak(minutes: rounds % 4 == 0 ? 15 : completed.breakMinutes)
+        }
+        guard let first = spans.first, let last = spans.last else {
+            if saveLog(next) { updateFocusReminders() }
+            return
+        }
+        let activity = Activity(title: current.title, category: current.category, start: first.start, end: last.end,
+                                planID: current.planID, segments: spans.count > 1 ? spans : nil)
+        next.records.append(activity)
+        queueReports(for: [activity], in: &next)
+        guard saveLog(next) else { return }
+        latestFinishedID = activity.id
+        if completed != nil { keepDeadlineNotificationUntil = .now.addingTimeInterval(2) }
+        updateFocusReminders()
+        status = "已记录 \(durationText(activity.elapsed))"
+        mirrorPending()
+        retryChangedReports()
+        exportScheduledReports()
+    }
+
+    func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "") {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activity = Activity(title: text.isEmpty ? category.name : text, category: category, start: start, end: end,
+                                reflection: normalizedReflection(reflection))
+        guard validate(activity) else { return }
+        var next = log
+        next.records.append(activity)
+        queueReports(for: [activity], in: &next)
+        guard saveLog(next) else { return }
+        status = "已记录 \(durationText(activity.elapsed))"
+        mirrorPending()
+        retryChangedReports()
+        exportScheduledReports()
+    }
+
+    func editRecord(_ original: Activity, category: ActivityCategory, title: String, from start: Date, to end: Date,
+                    reflection: String) -> Bool {
+        guard let index = log.records.firstIndex(where: { $0.id == original.id }),
+              end > start, end <= .now else {
+            problem = "请选择有效的起止时间。结束时间不能晚于现在。"
+            return false
+        }
+        let previous = log.records[index]
+        var edited = previous
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        edited.title = text.isEmpty ? category.name : text
+        edited.category = category
+        edited.reflection = normalizedReflection(reflection)
+        let timeChanged = start != previous.start || end != previous.end
+        if timeChanged {
+            edited.start = start
+            edited.end = end
+            if edited.segments != nil {
+                let spans = previous.editedSpans(from: start, to: end)
+                edited.start = spans.first?.start ?? start
+                edited.end = spans.last?.end ?? end
+                edited.segments = spans.count == 1 ? nil : spans
+            }
+            guard validate(edited) else { return false }
+        }
+        let calendarChanged = timeChanged || edited.category != previous.category || edited.title != previous.title
+        if calendarChanged {
+            edited.revision = max(.now, (previous.revision ?? .distantPast).addingTimeInterval(0.001))
+            edited.previousRanges = (previous.previousRanges ?? []) + [FocusSpan(start: previous.start, end: previous.end)]
+            edited.mirrored = false
+        } else if edited.reflection == previous.reflection {
+            return true
+        }
+        var next = log
+        next.records[index] = edited
+        queueReports(for: [previous, edited], in: &next)
+        guard saveLog(next) else { return false }
+        status = calendarChanged ? "已更新计时记录" : "已保存执行心得"
+        if calendarChanged { mirrorPending() }
+        retryChangedReports()
+        exportScheduledReports()
+        return true
+    }
+
+    private func normalizedReflection(_ text: String) -> String? {
+        let value = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private func validate(_ activity: Activity) -> Bool {
+        guard activity.end > activity.start, activity.end <= .now, activity.elapsed > 0 else {
+            problem = "请选择有效的起止时间。结束时间不能晚于现在。"
+            return false
+        }
+        let others = log.records.filter { $0.id != activity.id }.flatMap(\.spans)
+        let running = active?.timer.recordedSpans(until: .now) ?? []
+        guard !activity.overlaps(others + running) else {
+            problem = "这段时间与已有计时重叠。"
+            return false
+        }
+        return true
+    }
+
+    private func saveLog(_ next: ActivityLog) -> Bool {
+        guard canWriteLog else {
+            problem = "计时记录文件无法读取，写入已暂停。"
+            return false
+        }
+        do {
+            try JSONEncoder().encode(next).write(to: logURL, options: .atomic)
+            log = next
+            return true
+        } catch {
+            problem = "无法保存计时记录。\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func requestCalendar() {
+        Task {
+            do {
+                _ = try await store.requestFullAccessToEvents()
+                refreshCalendarStatus(includeHistory: true)
+                if !hasCalendarAccess { problem = "请在系统设置的「隐私与安全性 → 日历」中启用访问权限。" }
+            } catch {
+                problem = "无法连接苹果日历。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func requestReminders() {
+        Task {
+            do {
+                _ = try await store.requestFullAccessToReminders()
+                remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+                await refreshReminders()
+                if remindersAccess != .fullAccess {
+                    problem = "请在系统设置的「隐私与安全性 → 提醒事项」中启用访问权限。"
+                }
+            } catch {
+                problem = "无法连接提醒事项。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func refresh() {
+        Task { await reloadPermissions() }
+    }
+
+    private func reloadPermissions() async {
+        refreshCalendarStatus(includeHistory: true)
+        remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+        await refreshReminders()
+        await refreshNotificationSettings()
+        #if os(macOS)
+        loginStatus = SMAppService.mainApp.status
+        #endif
+
+        if hasNotificationAccess, reviewNotificationEnabled {
+            let pending = await notifications.pendingNotificationRequests()
+            if reviewNotificationEnabled, !pending.contains(where: { $0.identifier == notificationID }) {
+                await scheduleReviewNotification()
+            }
+        }
+    }
+
+    private func refreshCalendarStatus(includeHistory: Bool = false) {
+        calendarAccess = EKEventStore.authorizationStatus(for: .event)
+        guard hasCalendarAccess else {
+            plannedEvents = []
+            availableSources = []
+            return
+        }
+        availableSources = store.sources.filter { $0.sourceType == .calDAV || $0.sourceType == .local }
+        refreshTodayEvents()
+        if includeHistory || Date.now >= nextHistoryRefresh {
+            importCalendarHistory()
+            nextHistoryRefresh = .now.addingTimeInterval(300)
+        }
+        mirrorPending()
+    }
+
+    private func importCalendarHistory() {
+        guard canWriteLog, let source = calendarSource(), source.sourceType == .calDAV else { return }
+        let calendars = store.calendars(for: .event).filter {
+            $0.source.sourceIdentifier == source.sourceIdentifier && ActivityCategory.fromCalendarName($0.title) != nil
+        }
+        let now = Date.now
+        guard !calendars.isEmpty,
+              let since = localCalendar.date(byAdding: .year, value: -3, to: now) else { return }
+        let predicate = store.predicateForEvents(withStart: since, end: now, calendars: calendars)
+        let entries = store.events(matching: predicate).compactMap { event -> (Activity, CalendarRecordStamp)? in
+            guard let eventCalendar = event.calendar,
+                  let category = ActivityCategory.fromCalendarName(eventCalendar.title),
+                  let id = Activity.calendarID(from: event.notes),
+                  let stamp = CalendarRecordStamp(notes: event.notes),
+                  let start = event.startDate, let end = event.endDate,
+                  event.status != .canceled, end > start, end <= now else { return nil }
+
+            return (Activity(id: id, title: event.title ?? category.name, category: category,
+                             start: start, end: end, mirrored: true, revision: stamp.revision,
+                             calendarSourceID: source.sourceIdentifier), stamp)
+        }
+        let groups = Dictionary(grouping: entries) { $0.0.id }
+        let incoming = groups.values.compactMap { group -> Activity? in
+            let revisions = Dictionary(grouping: group) { $0.1.revision ?? .distantPast }
+            for revision in revisions.keys.sorted(by: >) {
+                let parts = revisions[revision] ?? []
+                guard let first = parts.first else { continue }
+                let indexed = Dictionary(parts.map { ($0.1.index, $0.0) }, uniquingKeysWith: { left, _ in left })
+                let ordered = indexed.keys.sorted().compactMap { indexed[$0] }
+                guard ordered.count == first.1.count, let last = ordered.last, var activity = ordered.first,
+                      parts.allSatisfy({ $0.1.count == first.1.count }) else { continue }
+                activity.end = last.end
+                if ordered.count > 1 {
+                    activity.segments = ordered.map { FocusSpan(start: $0.start, end: $0.end) }
+                }
+                return activity
+            }
+            return nil
+        }
+        var next = log
+        let before = Dictionary(log.records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard next.mergeCalendarRecords(incoming) else { return }
+        let changed = next.records.filter { item in
+            guard let old = before[item.id] else { return true }
+            return item.revision != old.revision
+        }
+        queueReports(for: changed + changed.compactMap { before[$0.id] }, in: &next)
+        if saveLog(next) {
+            status = "已接收日历中的计时记录"
+            retryChangedReports()
+            exportScheduledReports()
+        }
+    }
+
+    private func refreshTodayEvents() {
+        let day = ReviewPeriod.day.interval(at: .now)
+        let predicate = store.predicateForEvents(withStart: day.start, end: day.end, calendars: nil)
+        plannedEvents = store.events(matching: predicate).filter {
+            $0.status != .canceled && Activity.calendarID(from: $0.notes) == nil
+        }
+            .sorted { $0.startDate < $1.startDate }
+    }
+
+    private func calendarSource() -> EKSource? {
+        if !sourceSelection.isEmpty {
+            return availableSources.first { $0.sourceIdentifier == sourceSelection }
+        }
+        return availableSources.first {
+            $0.sourceType == .calDAV && $0.title.localizedCaseInsensitiveCompare("iCloud") == .orderedSame
+        }
+    }
+
+    var destinationDescription: String {
+        guard hasCalendarAccess else { return "授权后可同步计时记录。" }
+        return calendarSource().map { "计时记录将写入「\($0.title)」下按类别创建的日历。" }
+            ?? "请选择日历账户。开通 iCloud 日历后可跨设备同步。"
+    }
+
+    private func mirrorPending() {
+        guard hasCalendarAccess, canWriteLog, pendingCount > 0 else { return }
+        var next = log
+        var didMirror = false
+        var failed = false
+        for index in next.records.indices where !next.records[index].mirrored {
+            let activity = next.records[index]
+            let source = activity.calendarSourceID.flatMap { id in
+                availableSources.first { $0.sourceIdentifier == id }
+            } ?? (activity.calendarSourceID == nil ? calendarSource() : nil)
+            guard let source else { continue }
+            do {
+                let calendar = try calendar(for: activity.category, source: source)
+                try mirror(activity, to: calendar)
+                next.records[index].mirrored = true
+                next.records[index].calendarSourceID = source.sourceIdentifier
+                next.records[index].previousRanges = nil
+                didMirror = true
+            } catch {
+                store.reset()
+                problem = "计时记录已保存在本机，日历同步待重试。\(error.localizedDescription)"
+                failed = true
+                break
+            }
+        }
+        if didMirror, saveLog(next), !failed {
+            status = "已同步到苹果日历"
+        }
+    }
+
+    private func calendar(for category: ActivityCategory, source: EKSource) throws -> EKCalendar {
+        if let match = store.calendars(for: .event).first(where: {
+            $0.title == category.calendarName && $0.source.sourceIdentifier == source.sourceIdentifier
+                && $0.allowsContentModifications
+        }) {
+            return match
+        }
+
+        let calendar = EKCalendar(for: .event, eventStore: store)
+        calendar.title = category.calendarName
+        calendar.source = source
+        let hex = category.hex
+        calendar.cgColor = CGColor(srgbRed: CGFloat(hex >> 16) / 255,
+                                   green: CGFloat((hex >> 8) & 255) / 255,
+                                   blue: CGFloat(hex & 255) / 255, alpha: 1)
+        try store.saveCalendar(calendar, commit: true)
+        return calendar
+    }
+
+    private func mirror(_ activity: Activity, to calendar: EKCalendar) throws {
+        let calendars = store.calendars(for: .event).filter {
+            $0.source.sourceIdentifier == calendar.source.sourceIdentifier
+                && ActivityCategory.fromCalendarName($0.title) != nil
+        }
+        let ranges = (activity.previousRanges ?? []) + [FocusSpan(start: activity.start, end: activity.end)]
+        var existing: [String: EKEvent] = [:]
+        for range in ranges {
+            let query = store.predicateForEvents(withStart: range.start.addingTimeInterval(-60),
+                                                 end: range.end.addingTimeInterval(60), calendars: calendars)
+            for event in store.events(matching: query) where Activity.calendarID(from: event.notes) == activity.id {
+                if let identifier = event.eventIdentifier { existing[identifier] = event }
+            }
+        }
+        var unused = existing.values.sorted { $0.startDate < $1.startDate }
+        for (index, span) in activity.spans.enumerated() {
+            let match = unused.firstIndex { CalendarRecordStamp(notes: $0.notes)?.index == index }
+            let event = match.map { unused.remove(at: $0) } ?? EKEvent(eventStore: store)
+            event.calendar = calendar
+            event.title = activity.title
+            event.startDate = span.start
+            event.endDate = span.end
+            let stamp = CalendarRecordStamp(index: index, count: activity.spans.count, revision: activity.revision)
+            event.notes = activity.spans.count == 1 && activity.revision == nil
+                ? activity.calendarMarker : activity.calendarMarker + "\n" + stamp.text
+            event.availability = .free
+            try store.save(event, span: .thisEvent, commit: false)
+        }
+        for event in unused { try store.remove(event, span: .thisEvent, commit: false) }
+        try store.commit()
+    }
+
+    private func refreshReminders() async {
+        guard remindersAccess == .fullAccess else {
+            dueReminders = []
+            return
+        }
+        // The callback receives the EventKit objects on EventKit's queue.
+        let tomorrow = ReviewPeriod.day.interval(at: .now).end
+        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: tomorrow, calendars: nil)
+        dueReminders = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { items in
+                continuation.resume(returning: items ?? [])
+            }
+        }
+        dueReminders.sort {
+            ($0.dueDateComponents?.date ?? .distantFuture) < ($1.dueDateComponents?.date ?? .distantFuture)
+        }
+    }
+
+    func addReminder(title: String, due: Date, notes: String = "") {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, remindersAccess == .fullAccess else { return }
+        guard let calendar = store.defaultCalendarForNewReminders() else {
+            problem = "请先在提醒事项中选择一个默认列表。"
+            return
+        }
+        let reminder = EKReminder(eventStore: store)
+        reminder.calendar = calendar
+        reminder.title = text
+        let details = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !details.isEmpty { reminder.notes = details }
+        reminder.dueDateComponents = localCalendar.dateComponents(in: localCalendar.timeZone, from: due)
+        reminder.addAlarm(EKAlarm(absoluteDate: due))
+        do {
+            try store.save(reminder, commit: true)
+            status = "已添加提醒事项"
+            Task { await refreshReminders() }
+        } catch {
+            problem = "无法添加提醒事项。\(error.localizedDescription)"
+        }
+    }
+
+    func complete(_ reminder: EKReminder) {
+        let wasCompleted = reminder.isCompleted
+        reminder.isCompleted = true
+        do {
+            try store.save(reminder, commit: true)
+            dueReminders.removeAll { $0.calendarItemIdentifier == reminder.calendarItemIdentifier }
+        } catch {
+            reminder.isCompleted = wasCompleted
+            problem = "无法完成提醒事项。\(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func export(_ period: ReviewPeriod, date: Date, open: Bool) -> URL? {
+        do {
+            let url = try ReviewWriter.write(period, date: date, records: log.records, plans: plans, directory: reviewDirectory)
+            status = "已生成 \(period.rawValue)复盘"
+            #if os(macOS)
+            if open { openReview(url) }
+            #endif
+            return url
+        } catch {
+            problem = "无法写入复盘。\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    #if os(macOS)
+    func chooseReviewDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择复盘保存文件夹"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "选择"
+        panel.directoryURL = reviewDirectory
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.setReviewDirectory(url)
+        }
+    }
+
+    func resetReviewDirectory() {
+        setReviewDirectory(AppPaths.defaultReports)
+    }
+
+    private func setReviewDirectory(_ url: URL) {
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            guard FileManager.default.isWritableFile(atPath: url.path) else {
+                problem = "该文件夹无法写入。请选择有写入权限的文件夹。"
+                return
+            }
+            retryChangedReports()
+            if url == AppPaths.defaultReports {
+                defaults.removeObject(forKey: "reviewFolderPath")
+            } else {
+                defaults.set(url.path, forKey: "reviewFolderPath")
+            }
+            reviewDirectory = url
+            reportStamps.removeAll()
+            status = "已更新复盘保存位置"
+        } catch {
+            problem = "无法使用这个文件夹。\(error.localizedDescription)"
+        }
+    }
+
+    func showReviewDirectory() {
+        do {
+            try FileManager.default.createDirectory(at: reviewDirectory, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(reviewDirectory)
+        } catch {
+            problem = "无法打开复盘文件夹。\(error.localizedDescription)"
+        }
+    }
+
+    private func openReview(_ url: URL) {
+        let workspace = NSWorkspace.shared
+        if isInObsidianVault(url) {
+            var components = URLComponents()
+            components.scheme = "obsidian"
+            components.host = "open"
+            components.queryItems = [URLQueryItem(name: "path", value: url.path)]
+            if let link = components.url, workspace.urlForApplication(toOpen: link) != nil, workspace.open(link) { return }
+        }
+        if !workspace.open(url) { workspace.activateFileViewerSelecting([url]) }
+    }
+
+    private func isInObsidianVault(_ url: URL) -> Bool {
+        var folder = url.deletingLastPathComponent()
+        while folder.path != "/" {
+            if FileManager.default.fileExists(atPath: folder.appendingPathComponent(".obsidian").path) { return true }
+            folder = folder.deletingLastPathComponent()
+        }
+        return false
+    }
+    #endif
+
+    private func queueReports(for records: [Activity], in next: inout ActivityLog) {
+        let reports = ReviewWriter.affectedReports(by: records, directory: reviewDirectory)
+        let existing = reports.keys.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !existing.isEmpty {
+            let changes = existing.compactMap { url -> PendingReview? in
+                guard var item = reports[url] else { return nil }
+                item.directoryPath = reviewDirectory.path
+                return item
+            }
+            next.dirtyReports = Array(Set((next.dirtyReports ?? []) + changes))
+        }
+        reportStamps.removeAll()
+    }
+
+    private func retryChangedReports() {
+        guard canWriteLog, let pending = log.dirtyReports, !pending.isEmpty else { return }
+        var remaining: [PendingReview] = []
+        for item in pending {
+            let directory = item.directoryPath.map { URL(filePath: $0, directoryHint: .isDirectory) } ?? reviewDirectory
+            let url = ReviewWriter.url(for: item.period, date: item.date, directory: directory)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            do {
+                _ = try ReviewWriter.write(item.period, date: item.date, records: log.records, plans: plans, directory: directory)
+            } catch {
+                var retry = item
+                retry.directoryPath = directory.path
+                remaining.append(retry)
+                problem = "复盘更新待重试。\(error.localizedDescription)"
+            }
+        }
+        if pending != remaining {
+            var next = log
+            next.dirtyReports = remaining
+            _ = saveLog(next)
+        }
+    }
+
+    private func exportScheduledReports() {
+        guard autoExport, canWriteLog, !log.records.isEmpty || !plans.isEmpty else { return }
+        let now = Date.now
+        let clock = localCalendar.dateComponents([.hour, .minute], from: reviewTime)
+        let cutoff = localCalendar.date(bySettingHour: clock.hour ?? 21, minute: clock.minute ?? 30,
+                                        second: 0, of: now) ?? now
+        let previousDay = ReviewPeriod.day.interval(at: now).start.addingTimeInterval(-1)
+        let candidates: [(ReviewPeriod, Date)] = [
+            (.day, now >= cutoff ? now : previousDay),
+            (.week, ReviewPeriod.week.interval(at: now).start.addingTimeInterval(-1)),
+            (.month, ReviewPeriod.month.interval(at: now).start.addingTimeInterval(-1))
+        ]
+        for (period, date) in candidates {
+            let summary = ReviewSummary(period: period, date: date, records: log.records)
+            let key = "\(period.rawValue)\(period.label(at: date))"
+            let planCount = plans.filter { $0.start < summary.interval.end && $0.end > summary.interval.start }.count
+            let count = summary.records.count + planCount
+            guard count > 0, reportStamps[key] != count else { continue }
+            do {
+                _ = try ReviewWriter.write(period, date: date, records: log.records, plans: plans, directory: reviewDirectory)
+                reportStamps[key] = count
+            } catch {
+                reportStamps[key] = count
+                problem = "自动复盘写入失败。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setReviewTime(_ time: Date) {
+        reviewTime = time
+        let clock = localCalendar.dateComponents([.hour, .minute], from: time)
+        defaults.set(clock.hour, forKey: "reviewHour")
+        defaults.set(clock.minute, forKey: "reviewMinute")
+        if defaults.bool(forKey: "reviewNotifications") {
+            Task { await scheduleReviewNotification() }
+        }
+    }
+
+    private func updateFocusReminders() {
+        guard Date.now >= keepDeadlineNotificationUntil else {
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                self?.updateFocusReminders()
+            }
+            return
+        }
+        guard hasNotificationAccess else {
+            focusReminders.update(start: nil)
+            return
+        }
+        if let active, let preset = active.preset {
+            focusReminders.update(start: nil, deadline: active.timer.deadline(for: preset.target), rest: false)
+        } else if let rest = focusBreak {
+            focusReminders.update(start: nil, deadline: rest.clock?.deadline(for: rest.target), rest: true)
+        } else {
+            focusReminders.update(start: focusRemindersEnabled ? active?.timer.effectiveStart : nil)
+        }
+    }
+
+    private func refreshNotificationSettings() async {
+        let access = await notifications.notificationSettings().authorizationStatus
+        if notificationAccess != access { notificationAccess = access }
+        updateFocusReminders()
+    }
+
+    func requestFocusNotificationPermission() {
+        Task { _ = await requestNotificationPermission() }
+    }
+
+    private func requestNotificationPermission() async -> Bool {
+        do {
+            let allowed = try await notifications.requestAuthorization(options: [.alert, .sound])
+            await refreshNotificationSettings()
+            if !allowed {
+                problem = "请在系统设置的「通知」中允许苹果日历时间管理发送通知。"
+            }
+            return allowed
+        } catch {
+            problem = "无法开启通知。\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func toggleReviewNotification() {
+        if defaults.bool(forKey: "reviewNotifications") {
+            notifications.removePendingNotificationRequests(withIdentifiers: [notificationID])
+            defaults.set(false, forKey: "reviewNotifications")
+            status = "已关闭晚间提醒"
+            return
+        }
+        Task {
+            if await requestNotificationPermission(), !reviewNotificationEnabled {
+                await scheduleReviewNotification()
+            }
+        }
+    }
+
+    var reviewNotificationEnabled: Bool { defaults.bool(forKey: "reviewNotifications") }
+
+    private func scheduleReviewNotification() async {
+        let clock = localCalendar.dateComponents([.hour, .minute], from: reviewTime)
+        var components = DateComponents()
+        components.timeZone = localCalendar.timeZone
+        components.hour = clock.hour
+        components.minute = clock.minute
+        let content = UNMutableNotificationContent()
+        content.title = "今天的时间用在哪里了？"
+        content.body = "留 5 到 10 分钟回看时间轴，写下一项想保留的做法和一项想调整的安排。"
+        content.sound = .default
+        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: true)
+        do {
+            try await notifications.add(UNNotificationRequest(identifier: notificationID, content: content, trigger: trigger))
+            defaults.set(true, forKey: "reviewNotifications")
+            status = "已设置 \(calendarDate(reviewTime, format: "HH:mm")) 晚间提醒"
+        } catch {
+            problem = "无法保存晚间提醒。\(error.localizedDescription)"
+        }
+    }
+
+    #if os(macOS)
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                if SMAppService.mainApp.status == .notRegistered { try SMAppService.mainApp.register() }
+            } else if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            problem = "无法更改登录项。\(error.localizedDescription)"
+        }
+        loginStatus = SMAppService.mainApp.status
+    }
+    #endif
+}
+
+#if os(macOS)
+func colorForCategory(_ category: ActivityCategory) -> NSColor {
+    let hex = category.hex
+    return NSColor(srgbRed: CGFloat(hex >> 16) / 255,
+                   green: CGFloat((hex >> 8) & 255) / 255,
+                   blue: CGFloat(hex & 255) / 255, alpha: 1)
+}
+#endif

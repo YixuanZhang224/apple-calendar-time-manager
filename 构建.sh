@@ -1,0 +1,59 @@
+#!/bin/zsh
+set -euo pipefail
+
+project="$(cd "$(dirname "$0")" && pwd)"
+bundle="${1:-$project/build/苹果日历时间管理.app}"
+if [[ -e "$bundle" ]]; then
+    print -u2 "输出位置已有文件。请选择新的输出路径。"
+    exit 1
+fi
+
+architecture="${CALENDAR_TIME_ARCH:-universal}"
+case "$architecture" in
+    universal) architectures=(arm64 x86_64) ;;
+    arm64|x86_64) architectures=("$architecture") ;;
+    *) print -u2 "支持的架构为 universal、arm64 或 x86_64。"; exit 1 ;;
+esac
+
+mkdir -p "$(dirname "$bundle")"
+staging="$(mktemp -d "$(dirname "$bundle")/.calendar-time-build.XXXXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+
+candidate="$staging/苹果日历时间管理.app"
+mkdir -p "$candidate/Contents/MacOS"
+info="$candidate/Contents/Info.plist"
+cp "$project/源码/Info.plist" "$info"
+if [[ -n "${CALENDAR_TIME_BUNDLE_ID:-}" ]]; then
+    plutil -replace CFBundleIdentifier -string "$CALENDAR_TIME_BUNDLE_ID" "$info"
+fi
+plutil -lint "$info"
+
+sdk="$(xcrun --sdk macosx --show-sdk-path)"
+binaries=()
+for arch in "${architectures[@]}"; do
+    binary="$staging/CalendarTime-$arch"
+    xcrun swiftc -O -swift-version 5 -sdk "$sdk" -target "$arch-apple-macosx14.0" \
+        "$project/源码/ActivityModel.swift" \
+        "$project/源码/FocusReminder.swift" \
+        "$project/源码/TimeManager.swift" \
+        "$project/源码/CalendarTimeApp.swift" \
+        -o "$binary"
+    binaries+=("$binary")
+done
+
+executable="$candidate/Contents/MacOS/CalendarTime"
+if (( ${#binaries[@]} == 1 )); then
+    cp "${binaries[1]}" "$executable"
+else
+    xcrun lipo -create "${binaries[@]}" -output "$executable"
+fi
+
+identity="${CALENDAR_TIME_SIGN_IDENTITY:--}"
+if [[ "$identity" == "-" ]]; then
+    codesign --force --sign - "$candidate"
+else
+    codesign --force --sign "$identity" --options runtime --timestamp "$candidate"
+fi
+codesign --verify --strict "$candidate"
+mv "$candidate" "$bundle"
+print "$bundle"

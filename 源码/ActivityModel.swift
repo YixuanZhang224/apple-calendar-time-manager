@@ -1,0 +1,545 @@
+import Foundation
+
+struct ActivityCategory: RawRepresentable, Codable, CaseIterable, Hashable, Identifiable {
+    static let research = Self(rawValue: "research")!
+    static let writing = Self(rawValue: "writing")!
+    static let meeting = Self(rawValue: "meeting")!
+    static let learning = Self(rawValue: "learning")!
+    static let admin = Self(rawValue: "admin")!
+    static let life = Self(rawValue: "life")!
+    static let rest = Self(rawValue: "rest")!
+    static let allCases: [Self] = [.research, .writing, .meeting, .learning, .admin, .life, .rest]
+    private static let prefix = "时间记录 · "
+    let rawValue: String
+
+    init?(rawValue: String) {
+        if ["research", "writing", "meeting", "learning", "admin", "life", "rest"].contains(rawValue) {
+            self.rawValue = rawValue
+        } else if rawValue.hasPrefix("custom:"),
+                  let name = Self.cleanName(String(rawValue.dropFirst(7))) {
+            self.rawValue = "custom:" + name
+        } else { return nil }
+    }
+
+    init?(customName: String) {
+        self.init(rawValue: "custom:" + customName)
+    }
+
+    private static func cleanName(_ name: String) -> String? {
+        let text = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 24,
+              text.rangeOfCharacter(from: CharacterSet.newlines.union(.controlCharacters)) == nil,
+              !text.contains("<"), !text.contains(">") else { return nil }
+        return text
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let category = Self(rawValue: try container.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "无效的计时分类")
+        }
+        self = category
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    static func fromCalendarName(_ title: String) -> Self? {
+        guard title.hasPrefix(prefix) else { return nil }
+        return allCases.first { $0.calendarName == title }
+            ?? Self(customName: String(title.dropFirst(prefix.count)))
+    }
+
+    var id: Self { self }
+    var name: String {
+        switch self {
+        case .research: return "科研"
+        case .writing: return "写作"
+        case .meeting: return "会议"
+        case .learning: return "学习"
+        case .admin: return "行政"
+        case .life: return "生活"
+        case .rest: return "休息"
+        default: return String(rawValue.dropFirst(7))
+        }
+    }
+
+    var hex: UInt32 {
+        switch self {
+        case .research: return 0x2A7669
+        case .writing: return 0x5752A7
+        case .meeting: return 0x316F9E
+        case .learning: return 0x9D6A1E
+        case .admin: return 0x62717C
+        case .life: return 0xA14761
+        case .rest: return 0x38723E
+        default:
+            let colors: [UInt32] = [0x397A73, 0x795389, 0x9B5752, 0x376F9C, 0x836B35]
+            let index = name.utf8.reduce(0) { ($0 + Int($1)) % colors.count }
+            return colors[index]
+        }
+    }
+
+    var calendarName: String { Self.prefix + name }
+}
+
+enum FocusPreset: String, CaseIterable, Codable, Identifiable {
+    case standard, deep, quick
+
+    var id: Self { self }
+    var minutes: Int {
+        switch self {
+        case .standard: return 25
+        case .deep: return 50
+        case .quick: return 10
+        }
+    }
+    var breakMinutes: Int {
+        switch self {
+        case .standard: return 5
+        case .deep: return 10
+        case .quick: return 2
+        }
+    }
+    var label: String { "\(minutes) / \(breakMinutes)" }
+    var target: TimeInterval { TimeInterval(minutes * 60) }
+}
+
+struct FocusSpan: Codable {
+    var start: Date
+    var end: Date
+    var seconds: TimeInterval { end.timeIntervalSince(start) }
+
+    func clipped(to window: DateInterval) -> Self? {
+        let start = max(start, window.start)
+        let end = min(end, window.end)
+        return end > start ? Self(start: start, end: end) : nil
+    }
+}
+
+struct FocusClock: Codable {
+    var spans: [FocusSpan] = []
+    var runningSince: Date?
+
+    var accumulated: TimeInterval { spans.reduce(0) { $0 + $1.seconds } }
+    var effectiveStart: Date? { runningSince?.addingTimeInterval(-accumulated) }
+    func deadline(for target: TimeInterval) -> Date? { effectiveStart?.addingTimeInterval(target) }
+
+    func elapsed(at now: Date) -> TimeInterval {
+        accumulated + (runningSince.map { max(0, now.timeIntervalSince($0)) } ?? 0)
+    }
+
+    func recordedSpans(until now: Date) -> [FocusSpan] {
+        guard let runningSince, now > runningSince else { return spans }
+        return spans + [FocusSpan(start: runningSince, end: now)]
+    }
+
+    mutating func toggle(at now: Date) {
+        if runningSince == nil {
+            runningSince = now
+        } else {
+            spans = recordedSpans(until: now)
+            runningSince = nil
+        }
+    }
+}
+
+struct FocusBreak: Codable {
+    var minutes: Int
+    var clock: FocusClock?
+    var target: TimeInterval { TimeInterval(minutes * 60) }
+}
+
+func focusTimeText(_ seconds: TimeInterval, countdown: Bool = false) -> String {
+    let whole = Int(max(0, countdown ? seconds.rounded(.up) : seconds.rounded(.down)))
+    let remainder = String(format: "%02d:%02d", (whole / 60) % 60, whole % 60)
+    return whole >= 3600 ? "\(whole / 3600):\(remainder)" : remainder
+}
+
+struct ActiveActivity: Codable {
+    var title: String
+    var category: ActivityCategory
+    var start: Date
+    var planID: UUID?
+    var preset: FocusPreset?
+    var clock: FocusClock?
+    var timer: FocusClock { clock ?? FocusClock(runningSince: start) }
+}
+
+struct Activity: Identifiable, Codable {
+    var id = UUID()
+    var title: String
+    var category: ActivityCategory
+    var start: Date
+    var end: Date
+    var mirrored = false
+    var planID: UUID?
+    var segments: [FocusSpan]?
+    var revision: Date?
+    var previousRanges: [FocusSpan]?
+    var calendarSourceID: String?
+    var reflection: String?
+
+    var spans: [FocusSpan] { segments ?? [FocusSpan(start: start, end: end)] }
+    var elapsed: TimeInterval { spans.reduce(0) { $0 + $1.seconds } }
+
+    func editedSpans(from newStart: Date, to newEnd: Date) -> [FocusSpan] {
+        guard segments != nil else { return [FocusSpan(start: newStart, end: newEnd)] }
+        let duration = end.timeIntervalSince(start)
+        let moved = newEnd.timeIntervalSince(newStart) == duration || newStart >= end || newEnd <= start
+        let delta = moved ? newStart.timeIntervalSince(start) : 0
+        let window = DateInterval(start: newStart, end: newEnd)
+        var adjusted = spans.map {
+            FocusSpan(start: $0.start.addingTimeInterval(delta), end: $0.end.addingTimeInterval(delta))
+        }.compactMap { $0.clipped(to: window) }
+        if newStart < start.addingTimeInterval(delta), !adjusted.isEmpty { adjusted[0].start = newStart }
+        if newEnd > end.addingTimeInterval(delta), !adjusted.isEmpty { adjusted[adjusted.count - 1].end = newEnd }
+        return adjusted
+    }
+
+    func overlaps(_ others: [FocusSpan]) -> Bool {
+        spans.contains { span in others.contains { $0.start < span.end && $0.end > span.start } }
+    }
+
+    var calendarMarker: String { "计时记录 ID \(id.uuidString)" }
+
+    static func calendarID(from notes: String?) -> UUID? {
+        let prefix = "计时记录 ID "
+        guard let notes, notes.hasPrefix(prefix) else { return nil }
+        return notes.split(whereSeparator: \.isNewline).first.flatMap { UUID(uuidString: String($0.dropFirst(prefix.count))) }
+    }
+
+    func duration(in interval: DateInterval) -> TimeInterval {
+        spans.compactMap { $0.clipped(to: interval) }.reduce(0) { $0 + $1.seconds }
+    }
+}
+
+struct CalendarRecordStamp {
+    let index: Int
+    let count: Int
+    let revision: Date?
+
+    init(index: Int, count: Int, revision: Date?) {
+        self.index = index
+        self.count = count
+        self.revision = revision
+    }
+
+    init?(notes: String?) {
+        guard let notes, Activity.calendarID(from: notes) != nil else { return nil }
+        let lines = notes.split(whereSeparator: \.isNewline)
+        guard lines.count > 1 else {
+            self.init(index: 0, count: 1, revision: nil)
+            return
+        }
+        let fields = lines[1].split(separator: " ")
+        guard fields.count == 4, fields[0] == "v2", let index = Int(fields[1]),
+              let count = Int(fields[2]), (0..<max(0, count)).contains(index),
+              let time = Double(fields[3]), time.isFinite else { return nil }
+        self.init(index: index, count: count, revision: time == 0 ? nil : Date(timeIntervalSinceReferenceDate: time))
+    }
+
+    var text: String { "v2 \(index) \(count) \(revision?.timeIntervalSinceReferenceDate ?? 0)" }
+}
+
+struct WorkPlan: Identifiable, Codable {
+    var id = UUID()
+    var title: String
+    var category: ActivityCategory
+    var start: Date
+    var end: Date
+
+    func actual(in window: DateInterval, records: [Activity]) -> [(record: Activity, seconds: TimeInterval)] {
+        guard let slice = FocusSpan(start: start, end: end).clipped(to: window) else { return [] }
+        let time = DateInterval(start: slice.start, end: slice.end)
+        return records.sorted { $0.start < $1.start }.compactMap { record in
+            let duration = record.planID == id ? record.duration(in: window) : record.duration(in: time)
+            return duration > 0 ? (record, duration) : nil
+        }
+    }
+}
+
+struct PendingReview: Codable, Hashable {
+    let period: ReviewPeriod
+    let date: Date
+    var directoryPath: String?
+}
+
+struct ActivityLog: Codable {
+    var active: ActiveActivity?
+    var records: [Activity] = []
+    var customCategories: [ActivityCategory]?
+    var completedRounds: Int?
+    var focusBreak: FocusBreak?
+    var plans: [WorkPlan]?
+    var dirtyReports: [PendingReview]?
+
+    mutating func mergeCalendarRecords(_ incoming: [Activity]) -> Bool {
+        var indices = Dictionary(records.enumerated().map { ($0.element.id, $0.offset) },
+                                 uniquingKeysWith: { first, _ in first })
+        var changed = false
+        for item in incoming {
+            if let index = indices[item.id] {
+                guard records[index].mirrored,
+                      (item.revision ?? .distantPast) > (records[index].revision ?? .distantPast) else { continue }
+                var updated = item
+                updated.reflection = records[index].reflection
+                updated.planID = records[index].planID
+                records[index] = updated
+            } else {
+                indices[item.id] = records.count
+                records.append(item)
+            }
+            changed = true
+        }
+        return changed
+    }
+}
+
+enum ReviewPeriod: String, CaseIterable, Codable, Identifiable {
+    case day = "日"
+    case week = "周"
+    case month = "月"
+
+    var id: Self { self }
+
+    var component: Calendar.Component {
+        switch self {
+        case .day: return .day
+        case .week: return .weekOfYear
+        case .month: return .month
+        }
+    }
+
+    func interval(at date: Date) -> DateInterval {
+        localCalendar.dateInterval(of: component, for: date) ?? DateInterval(start: date, duration: 0)
+    }
+
+    func label(at date: Date) -> String {
+        let interval = interval(at: date)
+        switch self {
+        case .day: return calendarDate(interval.start)
+        case .week:
+            return "\(calendarDate(interval.start)) 至 \(calendarDate(interval.end.addingTimeInterval(-1)))"
+        case .month: return calendarDate(interval.start, format: "yyyy-MM")
+        }
+    }
+}
+
+var localCalendar: Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    calendar.firstWeekday = 2
+    calendar.minimumDaysInFirstWeek = 4
+    return calendar
+}
+
+func calendarDate(_ date: Date, format: String = "yyyy-MM-dd") -> String {
+    let formatter = DateFormatter()
+    formatter.calendar = localCalendar
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.timeZone = localCalendar.timeZone
+    formatter.dateFormat = format
+    return formatter.string(from: date)
+}
+
+func durationText(_ duration: TimeInterval) -> String {
+    let seconds = Int(max(0, duration))
+    if seconds < 60 { return "\(seconds) 秒" }
+    let hours = seconds / 3600
+    let minutes = (seconds / 60) % 60
+    return hours == 0 ? "\(minutes) 分钟" : "\(hours) 小时 \(minutes) 分钟"
+}
+
+struct CategoryDuration: Identifiable {
+    var category: ActivityCategory
+    var seconds: TimeInterval
+    var id: ActivityCategory { category }
+}
+
+struct ReviewSummary {
+    let interval: DateInterval
+    let records: [Activity]
+    let categories: [CategoryDuration]
+
+    init(period: ReviewPeriod, date: Date, records: [Activity]) {
+        let window = period.interval(at: date)
+        interval = window
+        let ordered = records.filter { $0.duration(in: window) > 0 }
+            .sorted {
+                if $0.start != $1.start { return $0.start < $1.start }
+                return $0.id.uuidString < $1.id.uuidString
+            }
+        self.records = ordered
+
+        // A time slice shared by two devices is assigned to the earlier recording.
+        var totals: [ActivityCategory: TimeInterval] = [:]
+        var coveredUntil = window.start
+        let slices = ordered.flatMap { record in
+            record.spans.compactMap { $0.clipped(to: window) }.map { (span: $0, record: record) }
+        }.sorted {
+            if $0.span.start != $1.span.start { return $0.span.start < $1.span.start }
+            if $0.record.start != $1.record.start { return $0.record.start < $1.record.start }
+            return $0.record.id.uuidString < $1.record.id.uuidString
+        }
+        for slice in slices {
+            let start = max(slice.span.start, coveredUntil)
+            let end = slice.span.end
+            guard end > start else { continue }
+            totals[slice.record.category, default: 0] += end.timeIntervalSince(start)
+            coveredUntil = end
+        }
+        categories = totals.map { CategoryDuration(category: $0.key, seconds: $0.value) }
+            .sorted { $0.seconds == $1.seconds ? $0.category.name < $1.category.name : $0.seconds > $1.seconds }
+    }
+
+    var total: TimeInterval { categories.reduce(0) { $0 + $1.seconds } }
+}
+
+enum AppPaths {
+    static let work = URL.applicationSupportDirectory.appending(path: "CalendarTime", directoryHint: .isDirectory)
+
+    static func log(defaults: UserDefaults) -> URL {
+        #if os(macOS)
+        if let path = defaults.string(forKey: "recordFilePath"), path.hasPrefix("/") {
+            return URL(filePath: path, directoryHint: .notDirectory)
+        }
+        #endif
+        return work.appending(path: "计时记录.json", directoryHint: .notDirectory)
+    }
+
+    static let defaultReports = work.appending(path: "复盘", directoryHint: .isDirectory)
+
+    static func reports(defaults: UserDefaults) -> URL {
+        #if os(macOS)
+        if let path = defaults.string(forKey: "reviewFolderPath"), path.hasPrefix("/") {
+            return URL(filePath: path, directoryHint: .isDirectory)
+        }
+        #endif
+        return defaultReports
+    }
+}
+
+enum ReviewWriter {
+    private static let startMarker = "<!-- 苹果日历时间管理：自动统计开始 -->"
+    private static let endMarker = "<!-- 苹果日历时间管理：自动统计结束 -->"
+
+    static func url(for period: ReviewPeriod, date: Date, directory: URL) -> URL {
+        directory.appendingPathComponent("\(period.label(at: date)) \(period.rawValue)复盘.md")
+    }
+
+    static func affectedReports(by records: [Activity], directory: URL) -> [URL: PendingReview] {
+        var reports: [URL: PendingReview] = [:]
+        for record in records {
+            for period in ReviewPeriod.allCases {
+                var window = period.interval(at: record.start)
+                while window.start < record.end, window.duration > 0 {
+                    reports[url(for: period, date: window.start, directory: directory)] = PendingReview(period: period, date: window.start)
+                    window = period.interval(at: window.end)
+                }
+            }
+        }
+        return reports
+    }
+
+    static func write(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan] = [], directory: URL) throws -> URL {
+        let summary = ReviewSummary(period: period, date: date, records: records)
+        let label = period.label(at: date)
+        let title = "\(label) \(period.rawValue)复盘"
+        let url = url(for: period, date: date, directory: directory)
+        let content = render(summary, period: period, plans: plans, records: records)
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let previous = try String(contentsOf: url, encoding: .utf8)
+            guard let start = previous.range(of: startMarker),
+                  let end = previous.range(of: endMarker, range: start.upperBound..<previous.endIndex)
+            else {
+                throw NSError(domain: "时间管理", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "已有同名复盘，找不到自动统计区域。请在 Obsidian 中查看该笔记。"
+                ])
+            }
+            let next = previous.replacingCharacters(in: start.lowerBound..<end.upperBound, with: content)
+            if next != previous {
+                try next.write(to: url, atomically: true, encoding: .utf8)
+            }
+        } else {
+            let prompts = """
+            ## 复盘
+
+            - 哪些投入推进了重要目标？
+            - 哪段时间被打断或高估了？
+            - 接下来想保留或调整什么？
+            """
+            try "# \(title)\n\n\(content)\n\n\(prompts)\n".write(to: url, atomically: true, encoding: .utf8)
+        }
+        return url
+    }
+
+    private static func plain(_ text: String) -> String {
+        text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func reflectionQuote(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines).map { line in
+            let escaped = line.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            return escaped.isEmpty ? ">" : "> " + escaped
+        }
+    }
+
+    private static func render(_ summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan], records: [Activity]) -> String {
+        var lines = [
+            startMarker, "## 实际时间记录", "",
+            "共 \(summary.records.count) 段，累计 \(durationText(summary.total))。统计来自主动计时及补记。",
+            ""
+        ]
+        for row in summary.categories {
+            let share = Int((row.seconds / max(1, summary.total) * 100).rounded())
+            lines.append("- \(row.category.name)　\(durationText(row.seconds))（\(share)%）")
+        }
+        if summary.records.isEmpty { lines.append("本期还没有计时记录。") }
+        let planned = plans.filter { $0.start < summary.interval.end && $0.end > summary.interval.start }
+            .sorted { $0.start < $1.start }
+        if !planned.isEmpty {
+            let format = period == .day ? "HH:mm" : "M-d HH:mm"
+            lines += ["", "### 计划与实际", ""]
+            for plan in planned {
+                let start = max(plan.start, summary.interval.start)
+                let end = min(plan.end, summary.interval.end)
+                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(plan.title))　计划 \(durationText(end.timeIntervalSince(start)))")
+                let actual = plan.actual(in: summary.interval, records: records)
+                if actual.isEmpty { lines.append("  - 暂无实际计时") }
+                for item in actual {
+                    let kind = item.record.planID == plan.id ? "按此计划启动" : "时段内的其他活动"
+                    lines.append("  - \(kind)　\(plain(item.record.title))　\(durationText(item.seconds))")
+                }
+            }
+        }
+        if period != .month, !summary.records.isEmpty {
+            lines += ["", "### 时间轴", ""]
+            for record in summary.records {
+                let start = max(record.start, summary.interval.start)
+                let end = min(record.end, summary.interval.end)
+                let format = period == .day ? "HH:mm" : "M-d HH:mm"
+                let title = plain(record.title)
+                let actual = record.spans.count > 1 ? "　（实际计时 \(durationText(record.duration(in: summary.interval)))）" : ""
+                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(record.category.name)　\(title)\(actual)")
+            }
+        }
+        let reflected = summary.records.filter { $0.reflection?.isEmpty == false }
+        if !reflected.isEmpty {
+            lines += ["", "### 执行心得", ""]
+            for record in reflected {
+                guard let note = record.reflection else { continue }
+                let date = calendarDate(max(record.start, summary.interval.start), format: "M-d HH:mm")
+                lines += ["**\(date)　\(plain(record.title))**", ""] + reflectionQuote(note) + [""]
+            }
+        }
+        return (lines + ["", endMarker]).joined(separator: "\n")
+    }
+}
