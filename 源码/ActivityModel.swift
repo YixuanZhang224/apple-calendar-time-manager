@@ -320,10 +320,20 @@ struct PendingReview: Codable, Hashable {
     var directoryPath: String?
 }
 
+struct CategorySettings: Codable {
+    var names: [String: String] = [:]
+    var inactive: Set<ActivityCategory> = []
+
+    func name(for category: ActivityCategory) -> String {
+        names[category.rawValue] ?? category.name
+    }
+}
+
 struct ActivityLog: Codable {
     var active: ActiveActivity?
     var records: [Activity] = []
     var customCategories: [ActivityCategory]?
+    var categorySettings: CategorySettings?
     var completedRounds: Int?
     var focusBreak: FocusBreak?
     var plans: [WorkPlan]?
@@ -608,12 +618,13 @@ enum ReviewWriter {
         return reports
     }
 
-    static func write(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan] = [], directory: URL) throws -> URL {
+    static func write(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan] = [], directory: URL,
+                      categorySettings: CategorySettings = .init()) throws -> URL {
         let summary = ReviewSummary(period: period, date: date, records: records)
         let label = period.label(at: date)
         let title = "\(label) \(period.rawValue)复盘"
         let url = url(for: period, date: date, directory: directory)
-        let content = render(summary, period: period, plans: plans)
+        let content = render(summary, period: period, plans: plans, categorySettings: categorySettings)
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: url.path) {
@@ -643,17 +654,18 @@ enum ReviewWriter {
     }
 
     static func writeSelection(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan],
-                               filter: ReviewFilter, directory: URL) throws -> URL {
+                               filter: ReviewFilter, directory: URL, categorySettings: CategorySettings = .init()) throws -> URL {
         let summary = ReviewSummary(period: period, date: date, records: records, filter: filter)
         let title = "\(period.label(at: date)) \(period.rawValue)专题复盘"
         let suffix = UUID().uuidString.prefix(8)
         let stamp = calendarDate(.now, format: "yyyyMMdd-HHmmss")
         let url = directory.appendingPathComponent("\(title) \(stamp)-\(suffix).md")
         let categories = filter.categories.map { items in
-            items.isEmpty ? "未选类别" : items.map { plain($0.name) }.sorted().joined(separator: "、")
+            items.isEmpty ? "未选类别" : items.map { plain(categorySettings.name(for: $0)) }.sorted().joined(separator: "、")
         } ?? "全部类别"
         let mode = filter.notesOnly ? " · 仅有心得" : ""
-        let content = render(summary, period: period, plans: plans, notesOnly: filter.notesOnly)
+        let content = render(summary, period: period, plans: plans, notesOnly: filter.notesOnly,
+                             categorySettings: categorySettings)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try "# \(title)\n\n范围：\(period.label(at: date)) · \(categories)\(mode)\n\n\(content)\n"
             .write(to: url, atomically: true, encoding: .utf8)
@@ -675,7 +687,7 @@ enum ReviewWriter {
     }
 
     private static func render(_ summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan],
-                               notesOnly: Bool = false) -> String {
+                               notesOnly: Bool = false, categorySettings: CategorySettings) -> String {
         var lines = [
             startMarker, "## 实际时间记录", "",
             "共 \(summary.records.count) 段，累计 \(durationText(summary.total))。统计来自主动计时及补记。",
@@ -684,14 +696,14 @@ enum ReviewWriter {
         let counts = Dictionary(grouping: summary.records, by: \.category).mapValues { $0.count }
         for row in summary.categories {
             let share = Int((row.seconds / max(1, summary.total) * 100).rounded())
-            lines.append("- \(plain(row.category.name))　\(durationText(row.seconds))（\(share)%） · \(counts[row.category, default: 0]) 段")
+            lines.append("- \(plain(categorySettings.name(for: row.category)))　\(durationText(row.seconds))（\(share)%） · \(counts[row.category, default: 0]) 段")
         }
         if summary.records.isEmpty { lines.append("本期还没有计时记录。") }
         if period != .day, !summary.records.isEmpty {
             lines += ["", "### 每日分类趋势", "", "| 日期 | 合计 | 各类别用时 |", "| --- | --- | --- |"]
             for day in summary.days where day.total > 0 {
                 let categories = day.categories.map {
-                    "\(plain($0.category.name).replacingOccurrences(of: "|", with: "&#124;")) \(durationText($0.seconds))"
+                    "\(plain(categorySettings.name(for: $0.category)).replacingOccurrences(of: "|", with: "&#124;")) \(durationText($0.seconds))"
                 }.joined(separator: "、")
                 lines.append("| \(calendarDate(day.date)) | \(durationText(day.total)) | \(categories) |")
             }
@@ -705,7 +717,7 @@ enum ReviewWriter {
                 let start = calendarDate(item.window.start, format: format)
                 let end = calendarDate(item.window.end, format: format)
                 let difference = notesOnly ? "" : " · \(item.difference)"
-                lines.append("- \(start) 至 \(end)　\(plain(item.plan.category.name))　\(plain(item.plan.title)) · 计划 \(durationText(item.window.duration)) · \(actualLabel) \(durationText(item.actual))\(difference)")
+                lines.append("- \(start) 至 \(end)　\(plain(categorySettings.name(for: item.plan.category)))　\(plain(item.plan.title)) · 计划 \(durationText(item.window.duration)) · \(actualLabel) \(durationText(item.actual))\(difference)")
                 for entry in item.linked {
                     lines.append("  - 按此计划启动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
                 }
@@ -730,7 +742,7 @@ enum ReviewWriter {
                 let start = max(record.start, summary.interval.start)
                 let end = min(record.end, summary.interval.end)
                 let link = unplannedIDs.contains(record.id) ? " · 未关联计划" : ""
-                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(record.category.name))　\(plain(record.title)) · \(durationText(summary.duration(for: record)))\(link)")
+                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(categorySettings.name(for: record.category)))　\(plain(record.title)) · \(durationText(summary.duration(for: record)))\(link)")
                 if let note = record.reflection, !note.isEmpty {
                     lines += ["", "  > **执行心得**", "  >"] + reflectionQuote(note).map { "  " + $0 } + [""]
                 }

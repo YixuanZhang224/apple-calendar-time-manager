@@ -19,6 +19,30 @@ struct PlanningActualSlice: Identifiable {
     }
 }
 
+struct PlanningGridColumns {
+    let width: CGFloat
+    let dayCount: Int
+    let split: Bool
+
+    var dayWidth: CGFloat { width / CGFloat(max(dayCount, 1)) }
+    var laneWidth: CGFloat { split ? dayWidth / 2 : dayWidth }
+
+    func origin(for day: Int, actual: Bool = false) -> CGFloat {
+        CGFloat(day) * dayWidth + (split && actual ? laneWidth : 0)
+    }
+
+    func dayIndex(at x: CGFloat) -> Int {
+        Int(min(CGFloat(max(dayCount - 1, 0)), max(0, x / max(dayWidth, 1))))
+    }
+
+    func planningDayIndex(at x: CGFloat) -> Int? {
+        guard dayCount > 0, x >= 0, x < width else { return nil }
+        let index = dayIndex(at: x)
+        if split && x >= origin(for: index, actual: true) { return nil }
+        return index
+    }
+}
+
 struct PlanningDay: Identifiable, Equatable {
     static let snap = 15.0
     static let defaultDuration = 30.0 * 60

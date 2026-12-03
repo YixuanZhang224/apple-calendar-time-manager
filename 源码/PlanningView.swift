@@ -149,7 +149,7 @@ struct PlanningView: View {
                         agenda(entries)
                     } else {
                         PlanningGrid(days: days, entries: entries, hours: displayedHours,
-                                     canStart: canStart, canAddPlan: showsPlanning,
+                                     canStart: canStart, canAddPlan: showsPlanning, split: content == .combined,
                                      reminderPreview: reminderPoint.flatMap(reminderSlot),
                                      create: addDraft, save: { _ = manager.savePlan($0) },
                                      edit: edit, editRecord: editRecord, start: start, delete: delete,
@@ -219,7 +219,7 @@ struct PlanningView: View {
                 ForEach(PlanningContent.allCases) { item in Text(item.title).tag(item) }
             }
             .labelsHidden().pickerStyle(.segmented).frame(width: 242)
-            if content != .planning {
+            if content == .actual {
                 Label("实际计时", systemImage: "clock.fill")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -446,7 +446,8 @@ struct PlanningView: View {
     private func reminderSlot(at point: CGPoint) -> DateInterval? {
         guard mode != .agenda, !days.isEmpty, let canvas = frames[.canvas], let viewport = frames[.viewport],
               canvas.width > 0, canvas.intersection(viewport).contains(point) else { return nil }
-        let column = min(days.count - 1, Int((point.x - canvas.minX) / (canvas.width / CGFloat(days.count))))
+        let columns = PlanningGridColumns(width: canvas.width, dayCount: days.count, split: content == .combined)
+        guard let column = columns.planningDayIndex(at: point.x - canvas.minX) else { return nil }
         let hours = displayedHours
         let minutes = Double(hours.lowerBound * 60) + Double((point.y - canvas.minY) / planningHourHeight) * 60
         return days[column].slot(at: minutes, hours: hours)
@@ -463,6 +464,7 @@ private struct PlanningGrid: View {
     let hours: Range<Int>
     let canStart: Bool
     let canAddPlan: Bool
+    let split: Bool
     let reminderPreview: DateInterval?
     let create: (DateInterval) -> Void
     let save: (WorkPlan) -> Void
@@ -488,7 +490,7 @@ private struct PlanningGrid: View {
                     HStack(alignment: .top, spacing: 0) {
                         hourLabels
                         GeometryReader { geometry in
-                            surface(columnWidth: geometry.size.width / CGFloat(days.count))
+                            surface(columns: PlanningGridColumns(width: geometry.size.width, dayCount: days.count, split: split))
                         }
                         .background { PlanningFrameReader(region: .canvas) }
                         .frame(height: gridHeight)
@@ -502,6 +504,7 @@ private struct PlanningGrid: View {
                     proxy.scrollTo(initialHour, anchor: .top)
                 }
                 .onChange(of: canAddPlan) { _, _ in clearPreview() }
+                .onChange(of: split) { _, _ in clearPreview() }
                 .onChange(of: days) { _, _ in
                     clearPreview()
                     proxy.scrollTo(initialHour, anchor: .top)
@@ -523,9 +526,11 @@ private struct PlanningGrid: View {
 
     private var headlines: some View {
         let allDay = entries.filter(\.allDay)
+        let rowHeight: CGFloat = (allDay.isEmpty ? 40 : 62) + (split ? 17 : 0)
         return HStack(alignment: .top, spacing: 0) {
             Text("全天").font(.caption2).foregroundStyle(.secondary)
-                .opacity(allDay.isEmpty ? 0 : 1).frame(width: rail, height: allDay.isEmpty ? 40 : 59, alignment: .bottom)
+                .opacity(allDay.isEmpty ? 0 : 1)
+                .frame(width: rail, height: rowHeight - 4, alignment: .bottom)
             ForEach(days) { day in
                 let events = allDay.filter { day.clipped($0.interval) != nil }
                 VStack(spacing: 3) {
@@ -535,26 +540,42 @@ private struct PlanningGrid: View {
                     } else {
                         Text(calendarDate(day.id, format: "M 月 d 日 EEEE"))
                     }
-                    if !events.isEmpty {
-                        Text(events.map(\.title).joined(separator: " · "))
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            .help(events.map(\.title).joined(separator: "\n"))
-                            .contextMenu {
-                                ForEach(events) { entry in
-                                    if let event = entry.event, event.calendar?.allowsContentModifications == true {
-                                        Button("删除 \(entry.title)…", role: .destructive) { delete(.event(event)) }
-                                    }
-                                }
-                            }
+                    if split {
+                        HStack(spacing: 0) {
+                            Text("规划").frame(maxWidth: .infinity)
+                            Text("实际").frame(maxWidth: .infinity)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    }
+                    if !allDay.isEmpty {
+                        HStack(spacing: 0) {
+                            allDayTitles(events)
+                            if split { Color.clear.frame(maxWidth: .infinity) }
+                        }
+                        .frame(height: 16)
                     }
                 }
                 .font(.callout.weight(.semibold)).lineLimit(1)
                 .foregroundStyle(day.interval.contains(.now) ? Color.accentColor : .primary)
-                .frame(maxWidth: .infinity, minHeight: allDay.isEmpty ? 40 : 62)
-                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, minHeight: rowHeight)
             }
         }
         .background(.quaternary.opacity(0.22))
+    }
+
+    private func allDayTitles(_ events: [PlanningEntry]) -> some View {
+        Text(events.map(\.title).joined(separator: " · "))
+            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            .frame(maxWidth: .infinity)
+            .help(events.map(\.title).joined(separator: "\n"))
+            .contextMenu {
+                ForEach(events) { entry in
+                    if let event = entry.event, event.calendar?.allowsContentModifications == true {
+                        Button("删除 \(entry.title)…", role: .destructive) { delete(.event(event)) }
+                    }
+                }
+            }
     }
 
     private var hourLabels: some View {
@@ -571,44 +592,50 @@ private struct PlanningGrid: View {
         .accessibilityHidden(true)
     }
 
-    private func surface(columnWidth: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            gridLines(columnWidth: columnWidth).allowsHitTesting(false)
-            if canAddPlan {
-                Color.clear
-                    .frame(width: columnWidth * CGFloat(days.count), height: gridHeight)
-                    .contentShape(Rectangle())
-                    .gesture(drawGesture(width: columnWidth))
-                    .accessibilityLabel("规划网格")
-            }
+    private func surface(columns: PlanningGridColumns) -> some View {
+        let planned = entries.filter { !$0.allDay && $0.actual == nil }
+        let actual = entries.filter { $0.actual != nil }
+        return ZStack(alignment: .topLeading) {
+            gridLines(columns: columns).allowsHitTesting(false)
 
             ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
-                let placements = PlanningPlacement.layout(entries.filter { !$0.allDay }, on: day, hours: hours, interval: \.interval)
-                ForEach(placements) { placement in
-                    block(placement, day: day, index: index, width: columnWidth)
+                if canAddPlan {
+                    Color.clear
+                        .frame(width: columns.laneWidth, height: gridHeight)
+                        .contentShape(Rectangle())
+                        .gesture(drawGesture(columns: columns))
+                        .offset(x: columns.origin(for: index))
+                        .accessibilityLabel("规划网格")
+                }
+                ForEach(PlanningPlacement.layout(planned, on: day, hours: hours, interval: \.interval)) { placement in
+                    block(placement, day: day, index: index, columns: columns)
+                }
+                ForEach(PlanningPlacement.layout(actual, on: day, hours: hours, interval: \.interval)) { placement in
+                    block(placement, day: day, index: index, columns: columns)
                 }
             }
 
             if let highlighted = adjustment.map({ DateInterval(start: $0.start, end: $0.end) }) ?? selection ?? reminderPreview {
-                highlight(highlighted, width: columnWidth).allowsHitTesting(false)
+                highlight(highlighted, columns: columns).allowsHitTesting(false)
             }
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 if let index = days.firstIndex(where: { $0.window(for: hours).contains(context.date) }) {
-                    Rectangle().fill(Color.accentColor).frame(width: columnWidth, height: 1)
-                        .offset(x: CGFloat(index) * columnWidth, y: vertical(days[index].minute(at: context.date)))
+                    Rectangle().fill(Color.accentColor).frame(width: columns.dayWidth, height: 1)
+                        .offset(x: columns.origin(for: index), y: vertical(days[index].minute(at: context.date)))
                 }
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
-        .frame(width: columnWidth * CGFloat(days.count), height: gridHeight, alignment: .topLeading)
+        .frame(width: columns.width, height: gridHeight, alignment: .topLeading)
         .coordinateSpace(name: coordinates)
     }
 
-    private func gridLines(columnWidth: CGFloat) -> some View {
+    private func gridLines(columns: PlanningGridColumns) -> some View {
         Canvas { context, size in
             var major = Path()
             var minor = Path()
+            var separators = Path()
             for hour in 0..<hours.count {
                 let y = CGFloat(hour) * hourHeight
                 major.move(to: CGPoint(x: 0, y: y))
@@ -616,24 +643,33 @@ private struct PlanningGrid: View {
                 minor.move(to: CGPoint(x: 0, y: y + hourHeight / 2))
                 minor.addLine(to: CGPoint(x: size.width, y: y + hourHeight / 2))
             }
-            for index in 0..<days.count {
-                let x = CGFloat(index) * columnWidth
+            for index in days.indices {
+                let x = columns.origin(for: index)
                 major.move(to: CGPoint(x: x, y: 0))
                 major.addLine(to: CGPoint(x: x, y: size.height))
+                if split {
+                    let middle = columns.origin(for: index, actual: true)
+                    let actualLane = CGRect(x: middle, y: 0, width: columns.laneWidth, height: size.height)
+                    context.fill(Path(actualLane), with: .color(.secondary.opacity(0.035)))
+                    separators.move(to: CGPoint(x: middle, y: 0))
+                    separators.addLine(to: CGPoint(x: middle, y: size.height))
+                }
             }
             context.stroke(major, with: .color(.secondary.opacity(0.24)), lineWidth: 1)
             context.stroke(minor, with: .color(.secondary.opacity(0.13)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            context.stroke(separators, with: .color(.secondary.opacity(0.25)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
         }
     }
 
     private func block(_ placement: PlanningPlacement<PlanningEntry>, day: PlanningDay,
-                       index: Int, width: CGFloat) -> some View {
+                       index: Int, columns: PlanningGridColumns) -> some View {
         let startMinute = day.minute(at: placement.interval.start)
         let endMinute = day.minute(at: placement.interval.end)
-        let columnWidth = width / CGFloat(placement.columns)
+        let columnWidth = columns.laneWidth / CGFloat(placement.columns)
         let blockWidth = max(1, columnWidth - 6)
         let height = max(12, durationHeight(endMinute - startMinute) - 2)
-        let x = CGFloat(index) * width + CGFloat(placement.column) * columnWidth + 3
+        let x = columns.origin(for: index, actual: placement.entry.actual != nil)
+            + CGFloat(placement.column) * columnWidth + 3
         let y = min(vertical(startMinute) + 1, gridHeight - height)
         let item = placement.entry
 
@@ -643,13 +679,16 @@ private struct PlanningGrid: View {
                               showStartGrip: plan.start >= day.window(for: hours).start,
                               showEndGrip: plan.end <= day.window(for: hours).end,
                               canStart: canStart,
-                              move: adjustmentGesture(plan, from: day, width: width),
-                              resizeStart: adjustmentGesture(plan, from: day, width: width, edge: .start),
-                              resizeEnd: adjustmentGesture(plan, from: day, width: width, edge: .end),
+                              move: adjustmentGesture(plan, from: day, columns: columns),
+                              resizeStart: adjustmentGesture(plan, from: day, columns: columns, edge: .start),
+                              resizeEnd: adjustmentGesture(plan, from: day, columns: columns, edge: .end),
                               open: { edit(plan) }, start: { start(plan) }, delete: { delete(.plan(plan)) })
                     .opacity(adjustment?.id == plan.id ? 0.4 : 1)
             } else if let record = item.actual {
-                Label(item.title, systemImage: "clock.fill")
+                HStack(spacing: 4) {
+                    if blockWidth >= 58 { Image(systemName: "clock.fill").accessibilityHidden(true) }
+                    Text(item.title)
+                }
                     .font(.caption.weight(.semibold)).lineLimit(1)
                     .padding(.horizontal, 5)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -672,7 +711,7 @@ private struct PlanningGrid: View {
                 .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 5))
                 .help("\(item.title) · \(planningTime(item.interval))")
                 .contentShape(Rectangle())
-                .gesture(drawGesture(width: width))
+                .gesture(drawGesture(columns: columns))
                 .contextMenu {
                     if let event = item.event, event.calendar?.allowsContentModifications == true {
                         Button("删除日程…", role: .destructive) { delete(.event(event)) }
@@ -684,47 +723,47 @@ private struct PlanningGrid: View {
         .offset(x: x, y: y)
     }
 
-    private func highlight(_ range: DateInterval, width: CGFloat) -> some View {
+    private func highlight(_ range: DateInterval, columns: PlanningGridColumns) -> some View {
         ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
             if let slice = day.clipped(range, hours: hours) {
                 Text(planningTime(slice)).font(.caption2.monospacedDigit()).lineLimit(1)
                     .foregroundStyle(Color.accentColor)
-                    .frame(width: max(1, width - 6), height: max(14, durationHeight(slice.duration / 60)))
+                    .frame(width: max(1, columns.laneWidth - 6), height: max(14, durationHeight(slice.duration / 60)))
                     .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
                     .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 1) }
-                    .offset(x: CGFloat(index) * width + 3, y: vertical(day.minute(at: slice.start)))
+                    .offset(x: columns.origin(for: index) + 3, y: vertical(day.minute(at: slice.start)))
             }
         }
     }
 
-    private func drawGesture(width: CGFloat) -> some Gesture {
+    private func drawGesture(columns: PlanningGridColumns) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(coordinates))
             .onChanged { value in
-                let day = day(at: value.startLocation.x, width: width)
+                let day = days[columns.dayIndex(at: value.startLocation.x)]
                 selection = day.selection(from: wallMinute(value.startLocation.y), to: wallMinute(value.location.y), hours: hours)
             }
             .onEnded { value in
-                let day = day(at: value.startLocation.x, width: width)
+                let day = days[columns.dayIndex(at: value.startLocation.x)]
                 selection = nil
                 create(day.selection(from: wallMinute(value.startLocation.y), to: wallMinute(value.location.y), hours: hours))
             }
     }
 
-    private func adjustmentGesture(_ plan: WorkPlan, from source: PlanningDay, width: CGFloat,
+    private func adjustmentGesture(_ plan: WorkPlan, from source: PlanningDay, columns: PlanningGridColumns,
                                    edge: PlanningEdge? = nil) -> AnyGesture<DragGesture.Value> {
         AnyGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(coordinates))
             .onChanged { value in
-                adjustment = adjusted(plan, value: value, source: source, width: width, edge: edge)
+                adjustment = adjusted(plan, value: value, source: source, columns: columns, edge: edge)
             }
             .onEnded { value in
                 adjustment = nil
-                let updated = adjusted(plan, value: value, source: source, width: width, edge: edge)
+                guard let updated = adjusted(plan, value: value, source: source, columns: columns, edge: edge) else { return }
                 if updated.start != plan.start || updated.end != plan.end { save(updated) }
             })
     }
 
     private func adjusted(_ plan: WorkPlan, value: DragGesture.Value, source: PlanningDay,
-                          width: CGFloat, edge: PlanningEdge?) -> WorkPlan {
+                          columns: PlanningGridColumns, edge: PlanningEdge?) -> WorkPlan? {
         let original = DateInterval(start: plan.start, end: plan.end)
         let delta = minute(value.translation.height)
         let result: DateInterval
@@ -732,16 +771,15 @@ private struct PlanningGrid: View {
             let baseline = edge == .start ? plan.start : plan.end
             result = source.resizing(original, edge: edge, to: source.minute(at: baseline) + delta, hours: hours)
         } else {
-            result = day(at: value.location.x, width: width).moving(original, from: source, offset: delta)
+            let x = value.location.x
+            let target = split ? columns.planningDayIndex(at: x) : columns.dayIndex(at: x)
+            guard let target else { return nil }
+            result = days[target].moving(original, from: source, offset: delta)
         }
         var updated = plan
         updated.start = result.start
         updated.end = result.end
         return updated
-    }
-
-    private func day(at x: CGFloat, width: CGFloat) -> PlanningDay {
-        days[min(days.count - 1, max(0, Int(x / max(1, width))))]
     }
 
     private func minute(_ y: CGFloat) -> Double { Double(y / hourHeight) * 60 }
@@ -840,7 +878,7 @@ private struct QuickPlanForm: View {
                 .focused($titleFocused)
                 .onSubmit(save)
             Picker("类别", selection: $plan.category) {
-                ForEach(manager.categories) { Text($0.name).tag($0) }
+                ForEach(manager.categories) { Text(manager.categoryName($0)).tag($0) }
             }
             HStack {
                 Spacer()

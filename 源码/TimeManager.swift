@@ -107,10 +107,30 @@ final class TimeManager: ObservableObject {
     var focusBreak: FocusBreak? { log.focusBreak }
     var roundNumber: Int { (log.completedRounds ?? 0) % 4 + 1 }
     var plans: [WorkPlan] { (log.plans ?? []).sorted { $0.start < $1.start } }
-    var categories: [ActivityCategory] {
+    var allCategories: [ActivityCategory] {
         var seen = Set<ActivityCategory>()
-        let used = log.records.map(\.category) + plans.map(\.category) + [active?.category, selectedCategory].compactMap { $0 }
+        let used = log.records.map(\.category) + (log.plans ?? []).map(\.category) + [active?.category, selectedCategory].compactMap { $0 }
         return (ActivityCategory.allCases + (log.customCategories ?? []) + used).filter { seen.insert($0).inserted }
+    }
+
+    var categories: [ActivityCategory] {
+        let inactive = categorySettings.inactive
+        return allCategories.filter { !inactive.contains($0) }
+    }
+
+    private var categorySettings: CategorySettings { log.categorySettings ?? .init() }
+
+    func categoryName(_ category: ActivityCategory) -> String {
+        categorySettings.name(for: category)
+    }
+
+    func isCategoryActive(_ category: ActivityCategory) -> Bool {
+        !categorySettings.inactive.contains(category)
+    }
+
+    func categoriesForEditing(_ category: ActivityCategory?) -> [ActivityCategory] {
+        guard let category, !isCategoryActive(category) else { return categories }
+        return categories + [category]
     }
 
     var syncReflectionsToCalendar: Bool { log.syncReflectionsToCalendar ?? false }
@@ -164,6 +184,8 @@ final class TimeManager: ObservableObject {
             problem = "无法打开计时记录。原文件已保留。\(error.localizedDescription)"
         }
 
+        selectActiveCategoryIfNeeded()
+
         #if os(macOS)
         tickTimer()
         Task { [weak self] in
@@ -199,32 +221,90 @@ final class TimeManager: ObservableObject {
         let now = Date.now
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         var next = log
-        next.active = ActiveActivity(title: text.isEmpty ? category.name : text, category: category,
+        next.active = ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
                                      start: now, planID: planID, preset: preset)
         if saveLog(next) {
-            selectedCategory = category
-            defaults.set(category.rawValue, forKey: "category")
+            if isCategoryActive(category) { selectCategory(category) }
             status = "已开始计时"
             tickTimer()
             updateFocusReminders()
         }
     }
 
-    func addCategory(_ name: String) -> ActivityCategory? {
-        guard let category = ActivityCategory(customName: name) else {
-            problem = "分类名称须为 1 到 24 个字，并且写在同一行。"
+    func addCategory(_ input: String) -> ActivityCategory? {
+        guard let category = ActivityCategory(customName: input) else {
+            problem = "请输入 1 到 24 个字的分类名称。"
             return nil
         }
-        if let existing = categories.first(where: { $0.name.localizedCaseInsensitiveCompare(category.name) == .orderedSame }) {
-            selectedCategory = existing
-            return existing
+        guard canUseCategoryName(category.name) else { return nil }
+        guard !allCategories.contains(where: { $0.calendarName == category.calendarName }) else {
+            problem = "此名称曾用于另一个分类，请选择不同的名称。"
+            return nil
         }
         var next = log
         next.customCategories = (next.customCategories ?? []) + [category]
         guard saveLog(next) else { return nil }
+        selectCategory(category)
+        return category
+    }
+
+    func renameCategory(_ category: ActivityCategory, to input: String) -> Bool {
+        guard let name = ActivityCategory(customName: input)?.name else {
+            problem = "请输入 1 到 24 个字的分类名称。"
+            return false
+        }
+        guard canUseCategoryName(name, excluding: category) else { return false }
+        guard name != categoryName(category) else { return true }
+        var settings = categorySettings
+        settings.names[category.rawValue] = name == category.name ? nil : name
+        return saveCategorySettings(settings, for: category)
+    }
+
+    func setCategoryActive(_ category: ActivityCategory, active: Bool) -> Bool {
+        guard isCategoryActive(category) != active else { return true }
+        var settings = categorySettings
+        if active {
+            settings.inactive.remove(category)
+        } else {
+            guard categories.count > 1 else {
+                problem = "请至少保留一个启用的分类。"
+                return false
+            }
+            settings.inactive.insert(category)
+        }
+        guard saveCategorySettings(settings, for: category) else { return false }
+        selectActiveCategoryIfNeeded()
+        return true
+    }
+
+    private func saveCategorySettings(_ settings: CategorySettings, for category: ActivityCategory) -> Bool {
+        var next = log
+        next.categorySettings = settings
+        if !ActivityCategory.allCases.contains(category), !(next.customCategories ?? []).contains(category) {
+            next.customCategories = (next.customCategories ?? []) + [category]
+        }
+        return saveLog(next)
+    }
+
+    private func canUseCategoryName(_ name: String, excluding category: ActivityCategory? = nil) -> Bool {
+        guard !allCategories.contains(where: {
+            $0 != category && categoryName($0).localizedCaseInsensitiveCompare(name) == .orderedSame
+        }) else {
+            problem = "已有同名分类，可在管理列表中找到它。"
+            return false
+        }
+        return true
+    }
+
+    private func selectActiveCategoryIfNeeded() {
+        if !isCategoryActive(selectedCategory), let first = categories.first {
+            selectCategory(first)
+        }
+    }
+
+    private func selectCategory(_ category: ActivityCategory) {
         selectedCategory = category
         defaults.set(category.rawValue, forKey: "category")
-        return category
     }
 
     func planLinking(_ entry: ReminderEntry, on date: Date) -> WorkPlan? {
@@ -411,7 +491,7 @@ final class TimeManager: ObservableObject {
 
     func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "") {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activity = Activity(title: text.isEmpty ? category.name : text, category: category, start: start, end: end,
+        let activity = Activity(title: text.isEmpty ? categoryName(category) : text, category: category, start: start, end: end,
                                 reflection: normalizedReflection(reflection))
         guard validate(activity) else { return }
         var next = log
@@ -434,7 +514,7 @@ final class TimeManager: ObservableObject {
         let previous = log.records[index]
         var edited = previous
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        edited.title = text.isEmpty ? category.name : text
+        edited.title = text.isEmpty ? categoryName(category) : text
         edited.category = category
         edited.reflection = normalizedReflection(reflection)
         let timeChanged = start != previous.start || end != previous.end
@@ -934,7 +1014,8 @@ final class TimeManager: ObservableObject {
     @discardableResult
     func export(_ period: ReviewPeriod, date: Date, open: Bool) -> URL? {
         do {
-            let url = try ReviewWriter.write(period, date: date, records: log.records, plans: plans, directory: reviewDirectory)
+            let url = try ReviewWriter.write(period, date: date, records: log.records, plans: plans,
+                                             directory: reviewDirectory, categorySettings: categorySettings)
             status = "已生成 \(period.rawValue)复盘"
             #if os(macOS)
             if open { openReview(url) }
@@ -950,7 +1031,8 @@ final class TimeManager: ObservableObject {
     func exportSelection(_ period: ReviewPeriod, date: Date, filter: ReviewFilter) {
         do {
             let url = try ReviewWriter.writeSelection(period, date: date, records: log.records, plans: plans,
-                                                      filter: filter, directory: reviewDirectory)
+                                                      filter: filter, directory: reviewDirectory,
+                                                      categorySettings: categorySettings)
             status = "已导出当前视图"
             openReview(url)
         } catch {
@@ -1050,7 +1132,8 @@ final class TimeManager: ObservableObject {
             let url = ReviewWriter.url(for: item.period, date: item.date, directory: directory)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             do {
-                _ = try ReviewWriter.write(item.period, date: item.date, records: log.records, plans: plans, directory: directory)
+                _ = try ReviewWriter.write(item.period, date: item.date, records: log.records, plans: plans,
+                                           directory: directory, categorySettings: categorySettings)
             } catch {
                 var retry = item
                 retry.directoryPath = directory.path
@@ -1084,7 +1167,8 @@ final class TimeManager: ObservableObject {
             let count = summary.records.count + planCount
             guard count > 0, reportStamps[key] != count else { continue }
             do {
-                _ = try ReviewWriter.write(period, date: date, records: log.records, plans: plans, directory: reviewDirectory)
+                _ = try ReviewWriter.write(period, date: date, records: log.records, plans: plans,
+                                             directory: reviewDirectory, categorySettings: categorySettings)
                 reportStamps[key] = count
             } catch {
                 reportStamps[key] = count

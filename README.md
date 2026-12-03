@@ -2,16 +2,15 @@
 
 用苹果日历看日程，工作时用番茄钟，到了复盘还要找回那天做了什么。这个原生 macOS App 把规划、菜单栏计时和 Markdown 复盘放在一起。比如，先给「论文写作」排一个小时，开始工作时点一下 ▶，结束后就能对照原计划、实际用时和写下的心得。
 
-[下载 Mac 版 1.4.11 测试包](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/download/v1.4.11-test.1/CalendarTime-macOS-1.4.11-universal-test.zip) · [查看发行说明](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.11-test.1)
+[下载 Mac 版 1.4.14 测试包](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/download/v1.4.14-test.1/CalendarTime-macOS-1.4.14-universal-test.zip) · [查看发行说明](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.14-test.1)
 
-## 1.4.11 新版变动
+## 1.4.14 新版变动
 
-- **规划显示模式**。日、周网格可切换「规划」「规划＋实际」「实际」。保存的计时在网格上分段显示，暂停的时间留空。
-- **关联待办与计划**。从「今日」或规划侧栏把待办排进当天的计划，或给已有计划关联一条待办。从计划启动的计时会归到该计划。
-- **计划复盘**。每条计划并排显示计划时长、实际时长和差异。可以单独写对比心得，保存到日、周、月复盘的 Markdown 中。
-- **提醒筛选**。筛选改成固定面板，支持按日期、列表和多选文字标签组合筛选。勾选多个标签时，匹配任一个即可。标题与备注里的文字标签可以筛选，苹果原生标签可从面板入口在系统「提醒事项」中查看。
+- **首页管理分类**。在「今日 → 管理分类」新增分类，给内置或自定义分类改名、停用和恢复。停用的分类会从新建计时和规划的选项中收起，历史记录仍可按该分类复盘。
+- **计划与实际并排**。日视图和周视图都可在「规划＋实际」模式中对照两栏，左侧为规划，右侧为实际计时。
+- **待办文字标签**。修复筛选面板里文字标签名称空白的问题，可继续勾选一个或多个标签。
 
-[查看上一版 1.4.8 的变动](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.8-test.1)
+[查看上一版 1.4.11 的变动](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.11-test.1)
 
 ## 一、核心功能
 
@@ -25,7 +24,7 @@
 
 支持 **macOS 14 及以上**，同一个下载包适用于 Apple 芯片和 Intel Mac。
 
-1. 在 [1.4.11 发行页](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.11-test.1) 的 **Assets** 里下载 `CalendarTime-macOS-1.4.11-universal-test.zip`。
+1. 在 [1.4.14 发行页](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.14-test.1) 的 **Assets** 里下载 `CalendarTime-macOS-1.4.14-universal-test.zip`。
 2. 解压，打开「苹果日历时间管理.app」，也可把它拖进「应用程序」。使用预编译版本无需安装 Xcode。
 3. 首次启动可选择连接苹果日历和提醒事项。macOS 会分别请求这两项权限。以后启动会使用系统已有的授权。
 
@@ -35,13 +34,15 @@
 
 ### 1. 先排出今天的计划
 
-打开「规划」，切到日视图或周视图。用「规划」「规划＋实际」「实际」切换网格上的内容。可以在日期栏输入 `2026-12-03` 后按回车，也可以点月历图标。点网格右下角的「显示时段」，设置每天想看到的开始和结束时间，清单仍按天列出全天安排。
+打开「规划」，切到日视图或周视图。用「规划」「规划＋实际」「实际」切换网格上的内容。「规划＋实际」把规划放在左侧，实际计时放在右侧。可以在日期栏输入 `2026-12-03` 后按回车，也可以点月历图标。点网格右下角的「显示时段」，设置每天想看到的开始和结束时间，清单仍按天列出全天安排。
 
 拖动时间网格的空白处可以带入起止时间。连接提醒事项后，可以把侧栏中的待办拖到网格，标题会自动带入，默认时长为 30 分钟。保存后可从原待办打开关联计划。
 
 ### 2. 开始计时，记录实际做了什么
 
 点计划块上的 **▶**，或在「今日」选择番茄倒计时或正计时。时间和当前事项会显示在 Mac 顶部菜单栏，单击打开计时菜单，双击打开主窗口。结束后，可以点实际时间轴对应记录下方的「写心得」，记下完成的事、卡住的地方和下次的调整。
+
+在「今日 → 管理分类」可以按自己的工作方式调整分类。改名后，App 和之后生成的复盘会使用新名称，苹果日历继续通过原有分类日历同步。
 
 在「设置 → 苹果日历」中可以选择计时同步账户。获得日历权限后，App 可显示苹果日程，并把实际计时记录写进所选账户的分类日历。
 

@@ -137,7 +137,7 @@ private final class TimerStatusMenu: NSObject {
             let categories = NSMenu()
             categories.autoenablesItems = false
             for category in manager.categories {
-                let start = action(category.name, #selector(startCategory(_:)))
+                let start = action(manager.categoryName(category), #selector(startCategory(_:)))
                 start.representedObject = category.rawValue
                 categories.addItem(start)
             }
@@ -226,8 +226,7 @@ private struct MainView: View {
     @State private var editingReflection: UUID?
     @State private var editingPlan: WorkPlan?
     @State private var planDay = Date.now
-    @State private var addingCategory = false
-    @State private var categoryName = ""
+    @State private var showingCategoryManager = false
     @Environment(\.controlActiveState) private var controlState
 
     var body: some View {
@@ -328,21 +327,8 @@ private struct MainView: View {
         .sheet(isPresented: $addingReminder) { ReminderForm(manager: manager) }
         .sheet(item: $editingRecord) { PastRecordForm(manager: manager, record: $0) }
         .sheet(item: $editingPlan) { PlanForm(manager: manager, plan: $0) }
-        .sheet(isPresented: $addingCategory) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("新增分类").font(.headline)
-                TextField("分类名称", text: $categoryName).textFieldStyle(.roundedBorder)
-                HStack {
-                    Spacer()
-                    Button("取消") { addingCategory = false }.keyboardShortcut(.cancelAction)
-                    Button("添加") {
-                        if manager.addCategory(categoryName) != nil { addingCategory = false }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(categoryName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || categoryName.count > 24)
-                }
-            }
-            .padding(20).frame(width: 350)
+        .sheet(isPresented: $showingCategoryManager) {
+            CategoryManagerView(manager: manager)
         }
     }
 
@@ -383,8 +369,7 @@ private struct MainView: View {
 
     private var timerCard: some View {
         FocusCard(manager: manager, title: $title) {
-            categoryName = ""
-            addingCategory = true
+            showingCategoryManager = true
         } addRecord: {
             addingRecord = true
         } writeReflection: { record in
@@ -564,10 +549,118 @@ private struct MainView: View {
     }
 }
 
+private struct CategoryManagerView: View {
+    @ObservedObject var manager: TimeManager
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedCategory: ActivityCategory?
+    @State private var newName = ""
+    @State private var editing: ActivityCategory?
+    @State private var editedName = ""
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("管理分类").font(.title3.weight(.semibold))
+            Text("停用的分类会从新建选项收起，仍可在历史记录和复盘中查看。")
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(manager.allCategories) { category in
+                        categoryRow(category)
+                        Divider()
+                    }
+                }
+            }
+            .frame(height: 300)
+            HStack {
+                TextField("新分类名称", text: $newName).textFieldStyle(.roundedBorder)
+                    .onSubmit(addCategory)
+                Button("添加分类", action: addCategory)
+                    .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 510)
+    }
+
+    private func categoryRow(_ category: ActivityCategory) -> some View {
+        let name = manager.categoryName(category)
+        let active = manager.isCategoryActive(category)
+        return HStack(spacing: 8) {
+            CategoryDot(category: category)
+            if editing == category {
+                TextField("分类名称", text: $editedName)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedCategory, equals: category)
+                    .onSubmit { saveName(for: category) }
+                Button("取消") {
+                    editing = nil
+                    error = nil
+                }
+                Button("保存") { saveName(for: category) }
+            } else {
+                Text(name).lineLimit(1).help(name)
+                if !active {
+                    Text("已停用").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("改名") {
+                    error = nil
+                    editedName = name
+                    editing = category
+                }
+                .accessibilityLabel("改名 \(name)")
+                Button(active ? "停用" : "恢复") {
+                    error = nil
+                    if !manager.setCategoryActive(category, active: !active) { showError() }
+                }
+                .accessibilityLabel("\(active ? "停用" : "恢复") \(name)")
+            }
+        }
+        .padding(.vertical, 7)
+        .onChange(of: editing) { _, current in
+            if current == category { focusedCategory = category }
+        }
+    }
+
+    private func addCategory() {
+        guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        error = nil
+        if manager.addCategory(newName) != nil {
+            newName = ""
+        } else {
+            showError()
+        }
+    }
+
+    private func saveName(for category: ActivityCategory) {
+        error = nil
+        if manager.renameCategory(category, to: editedName) {
+            editing = nil
+        } else {
+            showError()
+        }
+    }
+
+    private func showError() {
+        error = manager.problem
+        manager.problem = nil
+    }
+}
+
 private struct FocusCard: View {
     @ObservedObject var manager: TimeManager
     @Binding var title: String
-    let addCategory: () -> Void
+    let manageCategories: () -> Void
     let addRecord: () -> Void
     let writeReflection: (Activity) -> Void
     @Environment(\.colorScheme) private var scheme
@@ -598,6 +691,8 @@ private struct FocusCard: View {
                             .padding(.horizontal, 9).padding(.vertical, 5)
                             .background(tone(light: 0xeeeee4, dark: 0x24362e), in: Capsule())
                     }
+                    Button("管理分类", systemImage: "slider.horizontal.3", action: manageCategories)
+                        .buttonStyle(.borderless)
                     Button("补记", systemImage: "plus", action: addRecord).buttonStyle(.borderless)
                 }
                 if idle {
@@ -613,11 +708,8 @@ private struct FocusCard: View {
                         TextField("工作内容", text: $title).textFieldStyle(.roundedBorder)
                             .onSubmit { begin() }
                         Picker("分类", selection: $manager.selectedCategory) {
-                            ForEach(manager.categories) { Text($0.name).tag($0) }
+                            ForEach(manager.categories) { Text(manager.categoryName($0)).tag($0) }
                         }.labelsHidden().frame(maxWidth: 125)
-                        Button("新增分类", systemImage: "plus.circle", action: addCategory)
-                            .labelStyle(.iconOnly).buttonStyle(.borderless)
-                            .help("新增分类")
                     }
                     if let preset {
                         Picker("专注 / 休息（分钟）", selection: Binding(
@@ -631,7 +723,7 @@ private struct FocusCard: View {
                         CategoryDot(category: active.category)
                         Text(active.title).font(.title3.weight(.medium)).lineLimit(2)
                     }
-                    Text(active.category.name).foregroundStyle(muted)
+                    Text(manager.categoryName(active.category)).foregroundStyle(muted)
                 } else {
                     Text("休息 \(manager.focusBreak?.minutes ?? 0) 分钟").font(.title3.weight(.medium))
                 }
@@ -732,7 +824,7 @@ private struct ActivityRow: View {
                 Text("\(start)–\(end)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(record.title)
-                    Text(showsUnplanned ? "\(record.category.name) · 未关联计划" : record.category.name)
+                    Text(manager.categoryName(record.category) + (showsUnplanned ? " · 未关联计划" : ""))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -940,14 +1032,17 @@ private struct ReviewView: View {
                         }
                         ScrollView {
                             VStack(alignment: .leading, spacing: 6) {
-                                ForEach(manager.categories) { category in
+                                ForEach(manager.allCategories) { category in
                                     Toggle(isOn: Binding(
                                         get: { includedCategories?.contains(category) ?? true },
                                         set: { setCategory(category, included: $0) }
                                     )) {
                                         HStack(spacing: 7) {
                                             CategoryDot(category: category)
-                                            Text(category.name)
+                                            Text(manager.categoryName(category))
+                                            if !manager.isCategoryActive(category) {
+                                                Text("已停用").font(.caption).foregroundStyle(.secondary)
+                                            }
                                         }
                                     }
                                 }
@@ -966,7 +1061,7 @@ private struct ReviewView: View {
                 .toggleStyle(.checkbox)
                 .fixedSize()
             if let included, !included.isEmpty {
-                Text(included.map(\.name).sorted().joined(separator: "、"))
+                Text(included.map(manager.categoryName).sorted().joined(separator: "、"))
                     .font(.caption).lineLimit(1).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -974,13 +1069,13 @@ private struct ReviewView: View {
     }
 
     private func setCategory(_ category: ActivityCategory, included: Bool) {
-        var selection = includedCategories ?? Set(manager.categories)
+        var selection = includedCategories ?? Set(manager.allCategories)
         if included { selection.insert(category) } else { selection.remove(category) }
         storeCategories(selection)
     }
 
     private func storeCategories(_ categories: Set<ActivityCategory>) {
-        if categories == Set(manager.categories) {
+        if categories == Set(manager.allCategories) {
             categorySelection = Data()
         } else if let encoded = try? JSONEncoder().encode(categories.sorted { $0.rawValue < $1.rawValue }) {
             categorySelection = encoded
@@ -1068,7 +1163,8 @@ private struct ReviewView: View {
             ForEach(summary.categories) { row in
                 HStack(spacing: 10) {
                     CategoryDot(category: row.category)
-                    Text(row.category.name).lineLimit(1).help(row.category.name)
+                    let name = manager.categoryName(row.category)
+                    Text(name).lineLimit(1).help(name)
                         .frame(width: 76, alignment: .leading)
                     GeometryReader { geometry in
                         Capsule().fill(.quaternary)
@@ -1108,7 +1204,7 @@ private struct ReviewView: View {
                     Button("查看整个周期") { trendSelection = nil }
                 }
             }
-            ReviewTrendChart(days: days, selection: $trendSelection)
+            ReviewTrendChart(days: days, categoryName: manager.categoryName, selection: $trendSelection)
             if let selected {
                 HStack {
                     Text("\(calendarDate(selected.date, format: "M 月 d 日 EEEE")) · \(selected.total > 0 ? durationText(selected.total) : "暂无计时")")
@@ -1129,7 +1225,7 @@ private struct ReviewView: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     CategoryDot(category: item.category)
-                                    Text("\(item.category.name) \(durationText(item.seconds))")
+                                    Text("\(manager.categoryName(item.category)) \(durationText(item.seconds))")
                                 }
                             }
                             .font(.caption)
@@ -1200,6 +1296,7 @@ private struct TrendSelection: Equatable {
 
 private struct ReviewTrendChart: View {
     let days: [ReviewDay]
+    let categoryName: (ActivityCategory) -> String
     @Binding var selection: TrendSelection?
 
     private struct Segment: Identifiable {
@@ -1224,7 +1321,7 @@ private struct ReviewTrendChart: View {
                             yEnd: .value("小时", segment.upper))
                         .foregroundStyle(Color(nsColor: colorForCategory(segment.row.category)))
                         .opacity(opacity(for: day, category: segment.row.category))
-                        .accessibilityLabel("\(label(day.date)) \(segment.row.category.name)")
+                        .accessibilityLabel("\(label(day.date)) \(categoryName(segment.row.category))")
                         .accessibilityValue(durationText(segment.row.seconds))
                 }
             }
@@ -1397,7 +1494,7 @@ private struct PastRecordForm: View {
             Text(record == nil ? "补记" : "编辑记录").font(.headline)
             TextField("工作内容", text: $title)
             Picker("分类", selection: $category) {
-                ForEach(manager.categories) { Text($0.name).tag($0) }
+                ForEach(manager.categoriesForEditing(record?.category)) { Text(manager.categoryName($0)).tag($0) }
             }
             DatePicker("开始", selection: $start, in: ...Date.now)
             DatePicker("结束", selection: $end, in: ...Date.now)
@@ -1539,7 +1636,7 @@ private struct PlanForm: View {
         Form {
             TextField("计划名称", text: $plan.title)
             Picker("分类", selection: $plan.category) {
-                ForEach(manager.categories) { Text($0.name).tag($0) }
+                ForEach(manager.categoriesForEditing(savedPlan?.category)) { Text(manager.categoryName($0)).tag($0) }
             }
             DatePicker("计划开始", selection: $plan.start)
             DatePicker("计划结束", selection: $plan.end)
@@ -1645,9 +1742,13 @@ struct ReminderFilterButton: View {
     @Binding var scope: ReminderScope
     @Binding var list: String
     @Binding var storedLabels: String
-    @State private var showingFilters = false
-    @State private var lists: [ReminderListOption] = []
-    @State private var labels: [String] = []
+    @State private var filterOptions: FilterOptions?
+
+    private struct FilterOptions: Identifiable {
+        let id = UUID()
+        let lists: [ReminderListOption]
+        let labels: Set<String>
+    }
 
     private struct ReminderListOption: Identifiable {
         let id: String
@@ -1659,20 +1760,20 @@ struct ReminderFilterButton: View {
     var body: some View {
         let activeCount = selectedLabels.count + (list.isEmpty ? 0 : 1)
         Button {
-            lists = manager.reminderLists.map { ReminderListOption(id: $0.calendarIdentifier, title: $0.title) }
-            labels = manager.reminders.reduce(into: Set<String>()) { $0.formUnion($1.labels) }.sorted()
-            showingFilters = true
+            let lists = manager.reminderLists.map { ReminderListOption(id: $0.calendarIdentifier, title: $0.title) }
+            let labels = manager.reminders.reduce(into: Set<String>()) { $0.formUnion($1.labels) }
+            filterOptions = FilterOptions(lists: lists, labels: labels)
         } label: {
             Label(activeCount == 0 ? "筛选" : "筛选（\(activeCount)）", systemImage: "line.3.horizontal.decrease.circle")
         }
         .accessibilityLabel("筛选提醒事项")
         .accessibilityValue(selectedLabels.isEmpty ? scope.rawValue : selectedLabels.sorted().map { "#\($0)" }.joined(separator: "、"))
-        .popover(isPresented: $showingFilters, arrowEdge: .bottom) {
-            filterPanel
+        .popover(item: $filterOptions, arrowEdge: .bottom) { options in
+            filterPanel(options)
         }
     }
 
-    private var filterPanel: some View {
+    private func filterPanel(_ options: FilterOptions) -> some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Text("筛选提醒事项").font(.headline)
@@ -1684,7 +1785,7 @@ struct ReminderFilterButton: View {
                     }
                     .buttonStyle(.borderless)
                 }
-                Button("完成") { showingFilters = false }.keyboardShortcut(.defaultAction)
+                Button("完成") { filterOptions = nil }.keyboardShortcut(.defaultAction)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
@@ -1692,6 +1793,7 @@ struct ReminderFilterButton: View {
                         Picker("日期范围", selection: $scope) {
                             ForEach(ReminderScope.allCases) { Text($0.rawValue).tag($0) }
                         }
+                        .pickerStyle(.radioGroup).labelsHidden()
                     }
                     Divider()
                     filterSection("文字标签") {
@@ -1702,18 +1804,18 @@ struct ReminderFilterButton: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(selectedLabels.isEmpty ? .isSelected : [])
-                        ForEach(Set(labels).union(selectedLabels).sorted(), id: \.self) { tag in
+                        ForEach(options.labels.union(selectedLabels).sorted(), id: \.self) { tag in
                             Toggle("#\(tag)", isOn: labelSelection(for: tag))
                                 .toggleStyle(.checkbox)
                         }
-                        if labels.isEmpty {
+                        if options.labels.isEmpty && selectedLabels.isEmpty {
                             Text("标题或备注里写入 #待读 后，标签会出现在这里。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Text("可勾选多个标签，匹配其中任一个即可。")
                             .font(.caption).foregroundStyle(.secondary)
                         Button("在苹果提醒事项查看原生标签", systemImage: "arrow.up.right") {
-                            showingFilters = false
+                            filterOptions = nil
                             openSystemApp("Reminders")
                         }
                         .font(.caption).buttonStyle(.borderless)
@@ -1722,11 +1824,12 @@ struct ReminderFilterButton: View {
                     filterSection("苹果提醒事项列表") {
                         Picker("苹果提醒事项列表", selection: $list) {
                             Text("全部列表").tag("")
-                            ForEach(lists) { item in Text(item.title).tag(item.id) }
-                            if !list.isEmpty, !lists.contains(where: { $0.id == list }) {
+                            ForEach(options.lists) { item in Text(item.title).tag(item.id) }
+                            if !list.isEmpty, !options.lists.contains(where: { $0.id == list }) {
                                 Text("该列表已不可用").tag(list)
                             }
                         }
+                        .pickerStyle(.radioGroup).labelsHidden()
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1752,7 +1855,7 @@ struct ReminderFilterButton: View {
     private func filterSection<Content: View>(_ name: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text(name).font(.subheadline.weight(.semibold))
-            content().pickerStyle(.radioGroup).labelsHidden()
+            content()
         }
     }
 }
