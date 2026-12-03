@@ -220,7 +220,7 @@ private struct MainView: View {
     @State private var pendingDeletion: ScheduledDeletion?
     @AppStorage("todayReminderScope") private var reminderScope = ReminderScope.todayAndUndated
     @AppStorage("visibleReminderList") private var reminderList = ""
-    @AppStorage("visibleReminderLabel") private var reminderLabel = ""
+    @AppStorage("visibleReminderLabel") private var reminderLabels = ""
     @State private var title = ""
     @State private var editingRecord: Activity?
     @State private var editingReflection: UUID?
@@ -235,7 +235,8 @@ private struct MainView: View {
             header
             Divider()
             if screen == .planning {
-                PlanningView(manager: manager, date: $planDay, delete: { pendingDeletion = $0 }) {
+                PlanningView(manager: manager, date: $planDay, delete: { pendingDeletion = $0 },
+                             editRecord: { editingRecord = $0 }) {
                     editingPlan = $0
                 }
             } else {
@@ -415,7 +416,7 @@ private struct MainView: View {
                     Button { editingPlan = plan } label: { Image(systemName: "pencil") }
                         .accessibilityLabel("编辑计划 \(plan.title)").buttonStyle(.borderless)
                     Button {
-                        manager.start(plan.category, title: plan.title, preset: manager.selectedPreset, planID: plan.id)
+                        manager.startPlan(plan)
                     } label: { Image(systemName: "play.circle.fill") }
                     .accessibilityLabel("开始计时 \(plan.title)").buttonStyle(.borderless).disabled(!canStart)
                     ScheduleDeleteButton(label: "删除计划 \(plan.title)") { pendingDeletion = .plan(plan) }
@@ -476,15 +477,16 @@ private struct MainView: View {
                 Button("连接提醒事项") { manager.requestReminders() }
             } else {
                 HStack {
-                    ReminderFilterMenu(manager: manager, scope: $reminderScope, list: $reminderList, label: $reminderLabel)
+                    ReminderFilterButton(manager: manager, scope: $reminderScope, list: $reminderList, storedLabels: $reminderLabels)
                     Text(reminderScope.rawValue).font(.caption).foregroundStyle(.secondary)
                 }
-                let items = manager.filteredReminders(scope: reminderScope, list: reminderList, label: reminderLabel)
+                let items = manager.filteredReminders(scope: reminderScope, list: reminderList, labels: ReminderLabels.selection(from: reminderLabels))
                 if items.isEmpty {
                     Text("当前筛选下没有未完成的提醒。").foregroundStyle(.secondary)
                 }
                 LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(items) { entry in
+                        let linked = manager.planLinking(entry, on: .now)
                         HStack {
                             Button { manager.complete(entry.item) } label: { Image(systemName: "circle") }
                                 .buttonStyle(.borderless).disabled(!entry.item.calendar.allowsContentModifications)
@@ -492,13 +494,27 @@ private struct MainView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Button(entry.title) { startReminder(entry) }
                                     .buttonStyle(.plain).disabled(!canStart)
-                                Text("\(entry.item.calendar.title) · \(entry.dateLabel)")
+                                Text(linked.map { "今日计划 · \(calendarDate($0.start, format: "HH:mm"))" }
+                                     ?? "\(entry.item.calendar.title) · \(entry.dateLabel)")
                                     .font(.caption).foregroundStyle(.secondary)
                                 if let notes = entry.item.notes, !notes.isEmpty {
                                     Text(notes).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer(minLength: 0)
+                            Button {
+                                if let linked { editingPlan = linked }
+                                else {
+                                    let slot = PlanningDay(at: .now).reminderSlot(due: entry.due)
+                                    editingPlan = WorkPlan(title: entry.title, category: manager.selectedCategory,
+                                                           start: slot.start, end: slot.end, reminderLink: entry.planLink)
+                                }
+                            } label: {
+                                Image(systemName: linked == nil ? "calendar.badge.plus" : "link")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(linked == nil ? "加入今日规划" : "打开关联计划")
+                            .accessibilityLabel("\(linked == nil ? "加入今日规划" : "打开关联计划") \(entry.title)")
                             Button { startReminder(entry) } label: { Image(systemName: "play.circle.fill") }
                                 .accessibilityLabel("开始计时 \(entry.title)")
                                 .buttonStyle(.borderless).disabled(!canStart)
@@ -515,7 +531,11 @@ private struct MainView: View {
     }
 
     private func startReminder(_ entry: ReminderEntry) {
-        manager.start(manager.selectedCategory, title: entry.title, preset: manager.selectedPreset)
+        if let plan = manager.planLinking(entry, on: .now) {
+            manager.startPlan(plan)
+        } else {
+            manager.start(manager.selectedCategory, title: entry.title, preset: manager.selectedPreset)
+        }
     }
 
     private var activityCard: some View {
@@ -980,11 +1000,12 @@ private struct ReviewView: View {
                         Text("\(calendarDate(item.window.start, format: format))–\(calendarDate(item.window.end, format: format))")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
-                    Text("计划 \(durationText(item.window.duration)) · \(notesOnly ? "有心得的关联计时" : "关联计时") \(durationText(item.actual))")
-                        .font(.callout.monospacedDigit())
-                    if !notesOnly {
-                        Text(item.difference).foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 20) {
+                        planMetric("计划时长", durationText(item.window.duration))
+                        planMetric(notesOnly ? "有执行心得的实际时长" : "实际时长", durationText(item.actual))
+                        if !notesOnly { planMetric("差异", item.difference) }
                     }
+                    .padding(.vertical, 5)
                     ForEach(item.linked) { entry in
                         Text("按此计划启动　\(entry.record.title) · \(durationText(entry.seconds))")
                             .foregroundStyle(.secondary)
@@ -993,6 +1014,9 @@ private struct ReviewView: View {
                         Text("时段内的其他活动　\(entry.record.title) · \(durationText(entry.seconds))")
                             .foregroundStyle(.secondary)
                     }
+                    PlanComparisonNote(plan: item.plan) { manager.savePlanComparison($0, for: item.id) }
+                        .padding(.top, 3)
+                    if item.id != plans.last?.id { Divider().padding(.top, 6) }
                 }
             }
             if !unplanned.isEmpty {
@@ -1003,6 +1027,13 @@ private struct ReviewView: View {
             }
         }
         .padding(16).cardBackground()
+    }
+
+    private func planMetric(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.semibold)).monospacedDigit()
+        }
     }
 
     private func timeline(_ detail: ReviewSummary, unplanned: Set<UUID>, singleDay: Bool) -> some View {
@@ -1112,6 +1143,53 @@ private struct ReviewView: View {
             }
         }
         .padding(16).cardBackground()
+    }
+}
+
+private struct PlanComparisonNote: View {
+    let plan: WorkPlan
+    let save: (String) -> Bool
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if editing {
+                Text("对比心得").font(.caption.weight(.semibold))
+                TextEditor(text: $draft)
+                    .font(.callout)
+                    .frame(height: 80)
+                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+                    .focused($focused)
+                    .accessibilityLabel("对比心得 \(plan.title)")
+                    .onAppear { focused = true }
+                HStack {
+                    Spacer()
+                    Button("取消") { editing = false }
+                    Button("保存对比心得") { if save(draft) { editing = false } }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else if let note = plan.comparisonNote {
+                HStack {
+                    Text("对比心得").font(.caption.weight(.semibold))
+                    Spacer()
+                    Button(action: beginEditing) { Image(systemName: "pencil") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("编辑对比心得 \(plan.title)")
+                }
+                Text(note).font(.callout).textSelection(.enabled)
+            } else {
+                Button("写对比心得", systemImage: "square.and.pencil", action: beginEditing)
+                    .font(.caption).buttonStyle(.borderless)
+                    .accessibilityLabel("写对比心得 \(plan.title)")
+            }
+        }
+    }
+
+    private func beginEditing() {
+        draft = plan.comparisonNote ?? ""
+        editing = true
     }
 }
 
@@ -1452,7 +1530,10 @@ private struct PlanForm: View {
     @Environment(\.dismiss) private var dismiss
     @State var plan: WorkPlan
     @State private var copyingToReminders = false
+    @State private var choosingReminder = false
     @State private var confirmingDeletion = false
+
+    private var savedPlan: WorkPlan? { manager.plans.first { $0.id == plan.id } }
 
     var body: some View {
         Form {
@@ -1462,12 +1543,23 @@ private struct PlanForm: View {
             }
             DatePicker("计划开始", selection: $plan.start)
             DatePicker("计划结束", selection: $plan.end)
-            HStack {
-                ScheduleDeleteButton(label: "删除计划") { confirmingDeletion = true }
-                if manager.remindersAccess == .fullAccess {
-                    Button("加入提醒事项…") { copyingToReminders = true }
-                        .disabled(plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if (savedPlan ?? plan).reminderLink != nil {
+                HStack {
+                    Label("已关联提醒事项", systemImage: "link").foregroundStyle(.secondary)
+                    Spacer()
+                    if let savedPlan {
+                        Button("取消关联") { _ = manager.unlinkPlanReminder(savedPlan.id) }
+                            .buttonStyle(.borderless)
+                    }
                 }
+            } else if savedPlan != nil, manager.remindersAccess == .fullAccess {
+                HStack {
+                    Button("关联已有待办…") { choosingReminder = true }
+                    Button("加入提醒事项…") { copyingToReminders = true }
+                }
+            }
+            HStack {
+                if savedPlan != nil { ScheduleDeleteButton(label: "删除计划") { confirmingDeletion = true } }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存计划") {
@@ -1479,7 +1571,12 @@ private struct PlanForm: View {
             }
         }
         .padding(20).frame(width: 490)
-        .sheet(isPresented: $copyingToReminders) { ReminderForm(manager: manager, plan: plan) }
+        .sheet(isPresented: $copyingToReminders) {
+            if let savedPlan { ReminderForm(manager: manager, plan: savedPlan) }
+        }
+        .sheet(isPresented: $choosingReminder) {
+            ReminderLinkForm(manager: manager, planID: plan.id)
+        }
         .alert("删除计划时段？", isPresented: $confirmingDeletion) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
@@ -1488,6 +1585,46 @@ private struct PlanForm: View {
         } message: {
             Text(ScheduledDeletion.plan(manager.plans.first { $0.id == plan.id } ?? plan).message)
         }
+    }
+}
+
+private struct ReminderLinkForm: View {
+    @ObservedObject var manager: TimeManager
+    let planID: UUID
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+
+    var body: some View {
+        let choices = manager.reminders.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("关联已有待办").font(.headline)
+            TextField("查找待办", text: $search).textFieldStyle(.roundedBorder)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    if choices.isEmpty { Text("没有匹配的未完成待办。").foregroundStyle(.secondary) }
+                    ForEach(choices) { entry in
+                        Button {
+                            if manager.linkPlanReminder(planID, to: entry) { dismiss() }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.title)
+                                Text("\(entry.item.calendar.title) · \(entry.dateLabel)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(7).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 400, height: 320)
     }
 }
 
@@ -1503,43 +1640,120 @@ struct ScheduleDeleteButton: View {
     }
 }
 
-struct ReminderFilterMenu: View {
-    @ObservedObject var manager: TimeManager
+struct ReminderFilterButton: View {
+    let manager: TimeManager
     @Binding var scope: ReminderScope
     @Binding var list: String
-    @Binding var label: String
+    @Binding var storedLabels: String
+    @State private var showingFilters = false
+    @State private var lists: [ReminderListOption] = []
+    @State private var labels: [String] = []
+
+    private struct ReminderListOption: Identifiable {
+        let id: String
+        let title: String
+    }
+
+    private var selectedLabels: Set<String> { ReminderLabels.selection(from: storedLabels) }
 
     var body: some View {
-        let labels = manager.reminders.reduce(into: Set<String>()) { $0.formUnion($1.labels) }
-            .union(label.isEmpty ? [] : [label]).sorted()
-        let activeCount = [list, label].filter { !$0.isEmpty }.count
-        Menu {
-            Picker("日期范围", selection: $scope) {
-                ForEach(ReminderScope.allCases) { Text($0.rawValue).tag($0) }
-            }
-            Picker("苹果提醒事项列表", selection: $list) {
-                Text("全部列表").tag("")
-                ForEach(manager.reminderLists, id: \.calendarIdentifier) { calendar in
-                    Text(calendar.title).tag(calendar.calendarIdentifier)
-                }
-                if !list.isEmpty, !manager.reminderLists.contains(where: { $0.calendarIdentifier == list }) {
-                    Text("列表已不可用").tag(list)
-                }
-            }
-            Picker("文字标签", selection: $label) {
-                Text("全部文字标签").tag("")
-                ForEach(labels, id: \.self) { Text("#\($0)").tag($0) }
-            }
-            if activeCount > 0 {
-                Button("清除列表和标签筛选") {
-                    list = ""
-                    label = ""
-                }
-            }
+        let activeCount = selectedLabels.count + (list.isEmpty ? 0 : 1)
+        Button {
+            lists = manager.reminderLists.map { ReminderListOption(id: $0.calendarIdentifier, title: $0.title) }
+            labels = manager.reminders.reduce(into: Set<String>()) { $0.formUnion($1.labels) }.sorted()
+            showingFilters = true
         } label: {
             Label(activeCount == 0 ? "筛选" : "筛选（\(activeCount)）", systemImage: "line.3.horizontal.decrease.circle")
         }
         .accessibilityLabel("筛选提醒事项")
+        .accessibilityValue(selectedLabels.isEmpty ? scope.rawValue : selectedLabels.sorted().map { "#\($0)" }.joined(separator: "、"))
+        .popover(isPresented: $showingFilters, arrowEdge: .bottom) {
+            filterPanel
+        }
+    }
+
+    private var filterPanel: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("筛选提醒事项").font(.headline)
+                Spacer()
+                if !list.isEmpty || !selectedLabels.isEmpty {
+                    Button("清除列表和标签") {
+                        list = ""
+                        storedLabels = ""
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Button("完成") { showingFilters = false }.keyboardShortcut(.defaultAction)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    filterSection("日期范围") {
+                        Picker("日期范围", selection: $scope) {
+                            ForEach(ReminderScope.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                    }
+                    Divider()
+                    filterSection("文字标签") {
+                        Button {
+                            storedLabels = ""
+                        } label: {
+                            Label("不限标签", systemImage: selectedLabels.isEmpty ? "checkmark.circle.fill" : "circle")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selectedLabels.isEmpty ? .isSelected : [])
+                        ForEach(Set(labels).union(selectedLabels).sorted(), id: \.self) { tag in
+                            Toggle("#\(tag)", isOn: labelSelection(for: tag))
+                                .toggleStyle(.checkbox)
+                        }
+                        if labels.isEmpty {
+                            Text("标题或备注里写入 #待读 后，标签会出现在这里。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("可勾选多个标签，匹配其中任一个即可。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("在苹果提醒事项查看原生标签", systemImage: "arrow.up.right") {
+                            showingFilters = false
+                            openSystemApp("Reminders")
+                        }
+                        .font(.caption).buttonStyle(.borderless)
+                    }
+                    Divider()
+                    filterSection("苹果提醒事项列表") {
+                        Picker("苹果提醒事项列表", selection: $list) {
+                            Text("全部列表").tag("")
+                            ForEach(lists) { item in Text(item.title).tag(item.id) }
+                            if !list.isEmpty, !lists.contains(where: { $0.id == list }) {
+                                Text("该列表已不可用").tag(list)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 10)
+            }
+            .frame(height: 355)
+        }
+        .padding(16)
+        .frame(width: 345)
+    }
+
+    private func labelSelection(for tag: String) -> Binding<Bool> {
+        Binding {
+            selectedLabels.contains(tag)
+        } set: { included in
+            var updated = selectedLabels
+            if included { updated.insert(tag) }
+            else { updated.remove(tag) }
+            storedLabels = updated.sorted().joined(separator: ",")
+        }
+    }
+
+    private func filterSection<Content: View>(_ name: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(name).font(.subheadline.weight(.semibold))
+            content().pickerStyle(.radioGroup).labelsHidden()
+        }
     }
 }
 
@@ -1552,9 +1766,11 @@ struct ReminderForm: View {
     @State private var notes = ""
     @State private var due: Date
     @State private var hasDue: Bool
+    private let planID: UUID?
 
     init(manager: TimeManager, plan: WorkPlan? = nil) {
         self.manager = manager
+        planID = plan?.id
         _title = State(initialValue: plan?.title ?? "")
         _list = State(initialValue: manager.preferredReminderList)
         let now = Date.now
@@ -1585,7 +1801,8 @@ struct ReminderForm: View {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("加入苹果提醒事项") {
-                    if manager.addReminder(title: title, due: hasDue ? due : nil, notes: notes, listID: list) { dismiss() }
+                    if manager.addReminder(title: title, due: hasDue ? due : nil, notes: notes,
+                                           listID: list, planID: planID) { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

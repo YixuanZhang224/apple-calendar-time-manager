@@ -1,5 +1,24 @@
 import Foundation
 
+struct PlanningActualSlice: Identifiable {
+    let record: Activity
+    let spanIndex: Int
+    let interval: DateInterval
+
+    var id: String { "\(record.id.uuidString)-actual-\(spanIndex)" }
+
+    static func visible(in range: DateInterval, records: [Activity]) -> [Self] {
+        records.flatMap { record -> [Self] in
+            guard record.start < range.end && record.end > range.start else { return [] }
+            return record.spans.enumerated().compactMap { index, span in
+                guard let clipped = span.clipped(to: range) else { return nil }
+                return Self(record: record, spanIndex: index,
+                            interval: DateInterval(start: clipped.start, end: clipped.end))
+            }
+        }
+    }
+}
+
 struct PlanningDay: Identifiable, Equatable {
     static let snap = 15.0
     static let defaultDuration = 30.0 * 60
@@ -47,6 +66,14 @@ struct PlanningDay: Identifiable, Equatable {
         let duration = min(duration, visible.duration)
         let start = min(date(at: snapped(minute, hours: hours)), visible.end.addingTimeInterval(-duration))
         return DateInterval(start: start, duration: duration)
+    }
+
+    func reminderSlot(due: Date?, now: Date = .now, hours: Range<Int> = 0..<24) -> DateInterval {
+        let visible = window(for: hours)
+        let start = due.flatMap { visible.contains($0) ? $0 : nil }
+        let defaultMinute = hours.contains(9) ? 540 : Double(hours.lowerBound * 60)
+        let proposed = start ?? (visible.contains(now) ? now : nil)
+        return slot(at: proposed.map(minute(at:)) ?? defaultMinute, hours: hours)
     }
 
     func moving(_ range: DateInterval, from source: Self, offset: Double) -> DateInterval {

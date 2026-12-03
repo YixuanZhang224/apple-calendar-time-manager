@@ -34,12 +34,22 @@ private enum PlanningMode: String, CaseIterable, Identifiable {
     var period: ReviewPeriod { self == .day ? .day : .week }
 }
 
+private enum PlanningContent: String, CaseIterable, Identifiable {
+    case planning = "纯规划"
+    case combined = "规划＋实际"
+    case actual = "实际"
+
+    var id: Self { self }
+    var title: String { self == .planning ? "规划" : rawValue }
+}
+
 private struct PlanningEntry: Identifiable {
     let id: String
     let title: String
     let interval: DateInterval
     let plan: WorkPlan?
     let event: EKEvent?
+    let actual: Activity?
     let allDay: Bool
 
     init(_ plan: WorkPlan) {
@@ -48,6 +58,7 @@ private struct PlanningEntry: Identifiable {
         interval = DateInterval(start: plan.start, end: plan.end)
         self.plan = plan
         event = nil
+        actual = nil
         allDay = false
     }
 
@@ -57,11 +68,22 @@ private struct PlanningEntry: Identifiable {
         interval = DateInterval(start: event.startDate, end: max(event.endDate, event.startDate.addingTimeInterval(60)))
         plan = nil
         self.event = event
+        actual = nil
         allDay = event.isAllDay
     }
 
+    init(_ slice: PlanningActualSlice) {
+        id = slice.id
+        title = slice.record.title
+        interval = slice.interval
+        plan = nil
+        event = nil
+        actual = slice.record
+        allDay = false
+    }
+
     var tint: Color {
-        guard let hex = plan?.category.hex else { return .secondary }
+        guard let hex = (plan?.category ?? actual?.category)?.hex else { return .secondary }
         return Color(red: Double(hex >> 16) / 255,
                      green: Double((hex >> 8) & 255) / 255,
                      blue: Double(hex & 255) / 255)
@@ -72,9 +94,11 @@ struct PlanningView: View {
     @ObservedObject var manager: TimeManager
     @Binding var date: Date
     let delete: (ScheduledDeletion) -> Void
+    let editRecord: (Activity) -> Void
     let edit: (WorkPlan) -> Void
 
     @AppStorage("planningViewMode") private var mode = PlanningMode.day
+    @AppStorage("planningContent") private var content = PlanningContent.combined
     @AppStorage("planningDisplayedHours") private var storedHours = "0-24"
     @State private var showingHours = false
     @State private var firstHour = 0
@@ -85,7 +109,7 @@ struct PlanningView: View {
     @State private var addingReminder = false
     @AppStorage("planningReminderScope") private var reminderScope = ReminderScope.all
     @AppStorage("visibleReminderList") private var reminderList = ""
-    @AppStorage("visibleReminderLabel") private var reminderLabel = ""
+    @AppStorage("visibleReminderLabel") private var reminderLabels = ""
     @State private var frames: [PlanningFrame: CGRect] = [:]
     @GestureState private var reminderPoint: CGPoint?
 
@@ -103,20 +127,32 @@ struct PlanningView: View {
     private var visibleRange: DateInterval { mode.period.interval(at: date) }
     private var canStart: Bool { manager.active == nil && manager.focusBreak == nil }
 
+    private var showsPlanning: Bool { mode == .agenda || content != .actual }
+
+    private var visibleEntries: [PlanningEntry] {
+        let range = visibleRange
+        let planned = showsPlanning
+            ? manager.plans.filter { $0.start < range.end && $0.end > range.start }.map(PlanningEntry.init) + calendarEntries
+            : []
+        guard mode != .agenda, content != .planning else { return planned }
+        return planned + PlanningActualSlice.visible(in: range, records: manager.log.records).map(PlanningEntry.init)
+    }
+
     var body: some View {
-        let entries = manager.plans.filter { $0.start < visibleRange.end && $0.end > visibleRange.start }
-            .map(PlanningEntry.init) + calendarEntries
+        let entries = visibleEntries
         VStack(alignment: .leading, spacing: 13) {
             toolbar
+            if mode != .agenda { contentPicker }
             HStack(alignment: .top, spacing: 12) {
                 Group {
                     if mode == .agenda {
                         agenda(entries)
                     } else {
-                        PlanningGrid(days: days, entries: entries, hours: displayedHours, canStart: canStart,
+                        PlanningGrid(days: days, entries: entries, hours: displayedHours,
+                                     canStart: canStart, canAddPlan: showsPlanning,
                                      reminderPreview: reminderPoint.flatMap(reminderSlot),
                                      create: addDraft, save: { _ = manager.savePlan($0) },
-                                     edit: edit, start: start, delete: delete,
+                                     edit: edit, editRecord: editRecord, start: start, delete: delete,
                                      showDay: { date = $0; mode = .day })
                     }
                 }
@@ -124,12 +160,14 @@ struct PlanningView: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                 .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary).allowsHitTesting(false) }
 
-                if showingReminders { reminders }
+                if showsPlanning && showingReminders { reminders }
             }
             if mode != .agenda {
                 HStack {
-                    Text("在空白处拖出时段 · 拖动计划块移动 · 拉上下边缘调整时长")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if showsPlanning {
+                        Text("在空白处拖出时段 · 拖动计划块移动 · 拉上下边缘调整时长")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
                     hoursButton
                 }
@@ -157,19 +195,34 @@ struct PlanningView: View {
             }
             .labelsHidden().pickerStyle(.segmented).frame(width: 146)
             Spacer(minLength: 0)
-            Button("添加时段", systemImage: "plus") {
-                let day = PlanningDay(at: date)
-                let minute = day.minute(at: .now)
-                let hours = displayedHours
-                let defaultMinute = hours.contains(9) ? 540 : Double(hours.lowerBound * 60)
-                addDraft(day.slot(at: day.window(for: hours).contains(.now) ? minute : defaultMinute, hours: hours))
+            if showsPlanning {
+                Button("添加时段", systemImage: "plus") {
+                    let day = PlanningDay(at: date)
+                    let minute = day.minute(at: .now)
+                    let hours = displayedHours
+                    let defaultMinute = hours.contains(9) ? 540 : Double(hours.lowerBound * 60)
+                    addDraft(day.slot(at: day.window(for: hours).contains(.now) ? minute : defaultMinute, hours: hours))
+                }
+                .buttonStyle(.borderedProminent)
+                Button {
+                    showingReminders.toggle()
+                } label: { Image(systemName: "sidebar.right") }
+                .accessibilityLabel(showingReminders ? "隐藏提醒侧栏" : "显示提醒侧栏")
+                .help(showingReminders ? "隐藏提醒侧栏" : "显示提醒侧栏")
             }
-            .buttonStyle(.borderedProminent)
-            Button {
-                showingReminders.toggle()
-            } label: { Image(systemName: "sidebar.right") }
-            .accessibilityLabel(showingReminders ? "隐藏提醒侧栏" : "显示提醒侧栏")
-            .help(showingReminders ? "隐藏提醒侧栏" : "显示提醒侧栏")
+        }
+    }
+
+    private var contentPicker: some View {
+        HStack(spacing: 12) {
+            Picker("显示内容", selection: $content) {
+                ForEach(PlanningContent.allCases) { item in Text(item.title).tag(item) }
+            }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 242)
+            if content != .planning {
+                Label("实际计时", systemImage: "clock.fill")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -229,9 +282,9 @@ struct PlanningView: View {
                 }
             }
             if manager.remindersAccess == .fullAccess {
-                ReminderFilterMenu(manager: manager, scope: $reminderScope, list: $reminderList, label: $reminderLabel)
+                ReminderFilterButton(manager: manager, scope: $reminderScope, list: $reminderList, storedLabels: $reminderLabels)
                 Text(reminderScope.rawValue).font(.caption).foregroundStyle(.secondary)
-                let items = manager.filteredReminders(scope: reminderScope, list: reminderList, label: reminderLabel)
+                let items = manager.filteredReminders(scope: reminderScope, list: reminderList, labels: ReminderLabels.selection(from: reminderLabels))
                 if items.isEmpty {
                     Text("当前筛选下没有未完成的提醒。").font(.caption).foregroundStyle(.secondary)
                 } else {
@@ -241,15 +294,29 @@ struct PlanningView: View {
                     ScrollView {
                         LazyVStack(spacing: 6) {
                             ForEach(items) { entry in
+                                let linked = manager.planLinking(entry, on: date)
                                 HStack(alignment: .top, spacing: 5) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Label(entry.title, systemImage: "line.3.horizontal").lineLimit(3)
-                                        Text("\(entry.item.calendar.title) · \(entry.dateLabel)")
+                                        Text(linked.map { "已安排 · \(calendarDate($0.start, format: "HH:mm"))" }
+                                             ?? "\(entry.item.calendar.title) · \(entry.dateLabel)")
                                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
-                                    .gesture(reminderGesture(entry.title))
+                                    .gesture(reminderGesture(entry))
+                                    Button {
+                                        if let linked { edit(linked) }
+                                        else {
+                                            let slot = PlanningDay(at: date).reminderSlot(due: entry.due, hours: displayedHours)
+                                            edit(reminderPlan(entry, in: slot))
+                                        }
+                                    } label: {
+                                        Image(systemName: linked == nil ? "calendar.badge.plus" : "link")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help(linked == nil ? "安排进规划" : "打开关联计划")
+                                    .accessibilityLabel("\(linked == nil ? "安排进规划" : "打开关联计划") \(entry.title)")
                                     if entry.item.calendar.allowsContentModifications {
                                         ScheduleDeleteButton(label: "删除待办 \(entry.title)") { delete(.reminder(entry)) }
                                     }
@@ -276,7 +343,7 @@ struct PlanningView: View {
     }
 
     private func agenda(_ entries: [PlanningEntry]) -> some View {
-        let dated = manager.filteredReminders(scope: .all, list: reminderList, label: reminderLabel)
+        let dated = manager.filteredReminders(scope: .all, list: reminderList, labels: ReminderLabels.selection(from: reminderLabels))
             .compactMap { entry in entry.due.map { (day: localCalendar.startOfDay(for: $0), entry: entry) } }
         let remindersByDay = Dictionary(grouping: dated, by: \.day)
         return ScrollView {
@@ -358,13 +425,21 @@ struct PlanningView: View {
         draft = WorkPlan(title: "", category: manager.selectedCategory, start: interval.start, end: interval.end)
     }
 
-    private func reminderGesture(_ title: String) -> some Gesture {
+    private func reminderPlan(_ entry: ReminderEntry, in slot: DateInterval) -> WorkPlan {
+        WorkPlan(title: entry.title, category: manager.selectedCategory, start: slot.start,
+                 end: slot.end, reminderLink: entry.planLink)
+    }
+
+    private func reminderGesture(_ entry: ReminderEntry) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(planningSpace))
             .updating($reminderPoint) { value, point, _ in point = value.location }
             .onEnded { value in
                 guard let interval = reminderSlot(at: value.location) else { return }
-                draft = WorkPlan(title: title, category: manager.selectedCategory,
-                                 start: interval.start, end: interval.end)
+                if let linked = manager.planLinking(entry, on: interval.start) {
+                    edit(linked)
+                } else {
+                    draft = reminderPlan(entry, in: interval)
+                }
             }
     }
 
@@ -378,7 +453,7 @@ struct PlanningView: View {
     }
 
     private func start(_ plan: WorkPlan) {
-        manager.start(plan.category, title: plan.title, preset: manager.selectedPreset, planID: plan.id)
+        manager.startPlan(plan)
     }
 }
 
@@ -387,10 +462,12 @@ private struct PlanningGrid: View {
     let entries: [PlanningEntry]
     let hours: Range<Int>
     let canStart: Bool
+    let canAddPlan: Bool
     let reminderPreview: DateInterval?
     let create: (DateInterval) -> Void
     let save: (WorkPlan) -> Void
     let edit: (WorkPlan) -> Void
+    let editRecord: (Activity) -> Void
     let start: (WorkPlan) -> Void
     let delete: (ScheduledDeletion) -> Void
     let showDay: (Date) -> Void
@@ -424,6 +501,7 @@ private struct PlanningGrid: View {
                     clearPreview()
                     proxy.scrollTo(initialHour, anchor: .top)
                 }
+                .onChange(of: canAddPlan) { _, _ in clearPreview() }
                 .onChange(of: days) { _, _ in
                     clearPreview()
                     proxy.scrollTo(initialHour, anchor: .top)
@@ -496,11 +574,13 @@ private struct PlanningGrid: View {
     private func surface(columnWidth: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             gridLines(columnWidth: columnWidth).allowsHitTesting(false)
-            Color.clear
-                .frame(width: columnWidth * CGFloat(days.count), height: gridHeight)
-                .contentShape(Rectangle())
-                .gesture(drawGesture(width: columnWidth))
-                .accessibilityLabel("规划网格")
+            if canAddPlan {
+                Color.clear
+                    .frame(width: columnWidth * CGFloat(days.count), height: gridHeight)
+                    .contentShape(Rectangle())
+                    .gesture(drawGesture(width: columnWidth))
+                    .accessibilityLabel("规划网格")
+            }
 
             ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
                 let placements = PlanningPlacement.layout(entries.filter { !$0.allDay }, on: day, hours: hours, interval: \.interval)
@@ -568,6 +648,19 @@ private struct PlanningGrid: View {
                               resizeEnd: adjustmentGesture(plan, from: day, width: width, edge: .end),
                               open: { edit(plan) }, start: { start(plan) }, delete: { delete(.plan(plan)) })
                     .opacity(adjustment?.id == plan.id ? 0.4 : 1)
+            } else if let record = item.actual {
+                Label(item.title, systemImage: "clock.fill")
+                    .font(.caption.weight(.semibold)).lineLimit(1)
+                    .padding(.horizontal, 5)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .clipped()
+                    .background(item.tint.opacity(0.28), in: RoundedRectangle(cornerRadius: 5))
+                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(item.tint.opacity(0.7)).allowsHitTesting(false) }
+                    .contentShape(Rectangle())
+                    .help("实际 · \(item.title) · \(planningTime(placement.interval))")
+                    .accessibilityLabel("实际 · \(item.title) · \(planningTime(placement.interval))")
+                    .onTapGesture(count: 2) { editRecord(record) }
+                    .contextMenu { Button("编辑计时记录…") { editRecord(record) } }
             } else {
                 HStack(spacing: 4) {
                     Image(systemName: "calendar").accessibilityHidden(true)

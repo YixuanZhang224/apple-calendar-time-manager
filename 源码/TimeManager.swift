@@ -17,6 +17,10 @@ struct ReminderEntry: Identifiable {
     var title: String { item.title ?? "提醒事项" }
     var listID: String { item.calendar.calendarIdentifier }
 
+    var planLink: PlanReminderLink {
+        PlanReminderLink(id: id, externalID: item.calendarItemExternalIdentifier, listID: listID)
+    }
+
     init(_ item: EKReminder) {
         self.item = item
         due = item.dueDateComponents.flatMap { components in
@@ -121,12 +125,12 @@ final class TimeManager: ObservableObject {
         return ""
     }
 
-    func filteredReminders(scope: ReminderScope, list: String = "", label: String = "") -> [ReminderEntry] {
+    func filteredReminders(scope: ReminderScope, list: String = "", labels: Set<String> = []) -> [ReminderEntry] {
         let nextDay = ReviewPeriod.day.interval(at: .now).end
         return reminders.filter {
             scope.includes(due: $0.due, before: nextDay) &&
                 (list.isEmpty || $0.listID == list) &&
-                (label.isEmpty || $0.labels.contains(label))
+                ReminderLabels.matches($0.labels, anyOf: labels)
         }
     }
 
@@ -223,36 +227,71 @@ final class TimeManager: ObservableObject {
         return category
     }
 
+    func planLinking(_ entry: ReminderEntry, on date: Date) -> WorkPlan? {
+        let day = ReviewPeriod.day.interval(at: date)
+        return plans.first {
+            $0.start < day.end && $0.end > day.start && $0.reminderLink?.matches(entry.planLink) == true
+        }
+    }
+
+    func startPlan(_ plan: WorkPlan) {
+        guard let saved = plans.first(where: { $0.id == plan.id }) else { return }
+        start(saved.category, title: saved.title, preset: selectedPreset, planID: saved.id)
+    }
+
     func savePlan(_ plan: WorkPlan) -> Bool {
         guard plan.end > plan.start, !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             problem = "请填写工作内容，并选择有效的计划时段。"
             return false
         }
+        let existing = plans.first { $0.id == plan.id }
+        var updated = plan
+        if let existing {
+            updated.reminderLink = existing.reminderLink
+            updated.comparisonNote = existing.comparisonNote
+        }
+        return commitPlan(updated, replacing: existing, status: "已保存计划时段")
+    }
+
+    func savePlanComparison(_ note: String, for id: UUID) -> Bool {
+        guard let plan = plans.first(where: { $0.id == id }) else { return false }
+        var updated = plan
+        updated.comparisonNote = normalizedReflection(note)
+        if updated.comparisonNote == plan.comparisonNote { return true }
+        return commitPlan(updated, replacing: plan, status: "已保存对比心得")
+    }
+
+    func linkPlanReminder(_ id: UUID, to entry: ReminderEntry) -> Bool {
+        guard let plan = plans.first(where: { $0.id == id }) else { return false }
+        var updated = plan
+        updated.reminderLink = entry.planLink
+        return commitPlan(updated, replacing: plan, status: "已关联到提醒事项")
+    }
+
+    func unlinkPlanReminder(_ id: UUID) -> Bool {
+        guard let plan = plans.first(where: { $0.id == id }) else { return false }
+        var updated = plan
+        updated.reminderLink = nil
+        return commitPlan(updated, replacing: plan, status: "已取消计划与提醒事项的关联")
+    }
+
+    func deletePlan(_ plan: WorkPlan) -> Bool {
+        guard let saved = plans.first(where: { $0.id == plan.id }) else { return true }
+        return commitPlan(nil, replacing: saved, status: "已删除计划时段")
+    }
+
+    private func commitPlan(_ plan: WorkPlan?, replacing previous: WorkPlan?, status message: String) -> Bool {
         var next = log
         var updated = plans
-        let previous = updated.first { $0.id == plan.id }
-        updated.removeAll { $0.id == plan.id }
-        updated.append(plan)
+        if let previous { updated.removeAll { $0.id == previous.id } }
+        if let plan { updated.append(plan) }
         next.plans = updated
         let ranges = [plan, previous].compactMap { $0 }.map {
             Activity(title: $0.title, category: $0.category, start: $0.start, end: $0.end)
         }
         queueReports(for: ranges, in: &next)
         guard saveLog(next) else { return false }
-        status = "已保存计划时段"
-        retryChangedReports()
-        exportScheduledReports()
-        return true
-    }
-
-    func deletePlan(_ plan: WorkPlan) -> Bool {
-        guard let current = plans.first(where: { $0.id == plan.id }) else { return true }
-        var next = log
-        next.plans = plans.filter { $0.id != plan.id }
-        queueReports(for: [Activity(title: current.title, category: current.category,
-                                    start: current.start, end: current.end)], in: &next)
-        guard saveLog(next) else { return false }
-        status = "已删除计划时段"
+        status = message
         retryChangedReports()
         exportScheduledReports()
         return true
@@ -799,12 +838,20 @@ final class TimeManager: ObservableObject {
     }
 
     @discardableResult
-    func addReminder(title: String, due: Date?, notes: String = "", listID: String = "") -> Bool {
+    func addReminder(title: String, due: Date?, notes: String = "", listID: String = "",
+                     planID: UUID? = nil) -> Bool {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
         guard remindersAccess == .fullAccess else {
             problem = "请先连接苹果提醒事项。"
             return false
+        }
+        let linkedPlan = planID.flatMap { id in plans.first { $0.id == id } }
+        if planID != nil {
+            guard let linkedPlan, linkedPlan.reminderLink == nil, canWriteLog else {
+                problem = "请保存计划，并确认它可关联新的提醒。"
+                return false
+            }
         }
         let destination = listID.isEmpty ? store.defaultCalendarForNewReminders() : store.calendar(withIdentifier: listID)
         guard let destination, destination.allowedEntityTypes.contains(.reminder),
@@ -829,6 +876,19 @@ final class TimeManager: ObservableObject {
         }
         do {
             try store.save(reminder, commit: true)
+            if let linkedPlan {
+                var updated = linkedPlan
+                updated.reminderLink = ReminderEntry(reminder).planLink
+                if !commitPlan(updated, replacing: linkedPlan, status: "已关联到计划") {
+                    do {
+                        try store.remove(reminder, commit: true)
+                    } catch {
+                        problem = "提醒已创建，但计划关联未能保存。可以在苹果提醒事项中找到它。"
+                    }
+                    Task { await refreshReminders() }
+                    return false
+                }
+            }
             defaults.set(listID, forKey: "lastReminderList")
             status = "已加入苹果提醒事项 · \(destination.title)"
             Task { await refreshReminders() }

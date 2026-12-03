@@ -253,12 +253,26 @@ struct CalendarRecordStamp {
     var text: String { "v2 \(index) \(count) \(revision?.timeIntervalSinceReferenceDate ?? 0)" }
 }
 
+struct PlanReminderLink: Codable, Equatable {
+    let id: String
+    let externalID: String?
+    let listID: String
+
+    func matches(_ other: Self) -> Bool {
+        if id == other.id { return true }
+        guard listID == other.listID, let externalID, !externalID.isEmpty else { return false }
+        return externalID == other.externalID
+    }
+}
+
 struct WorkPlan: Identifiable, Codable {
     var id = UUID()
     var title: String
     var category: ActivityCategory
     var start: Date
     var end: Date
+    var reminderLink: PlanReminderLink?
+    var comparisonNote: String?
 }
 
 enum ReminderScope: String, CaseIterable, Identifiable {
@@ -280,8 +294,16 @@ enum ReminderScope: String, CaseIterable, Identifiable {
 }
 
 enum ReminderLabels {
-    private static let hashtag = #/(?:^|[^\p{L}\p{N}_])#([\p{L}\p{N}_-]+)/#
+    private static let hashtag = #/(?:^|[^\p{L}\p{N}_])[#＃]([\p{L}\p{N}_-]+)/#
     private static let titlePrefix = #/^([\p{L}\p{N}_-]{1,12})[:：]/#
+
+    static func selection(from stored: String) -> Set<String> {
+        Set(stored.split(separator: ",").map(String.init))
+    }
+
+    static func matches(_ labels: Set<String>, anyOf selected: Set<String>) -> Bool {
+        selected.isEmpty || !labels.isDisjoint(with: selected)
+    }
 
     static func read(title: String, notes: String) -> Set<String> {
         var labels = Set((title + "\n" + notes).matches(of: hashtag).map { String($0.output.1).lowercased() })
@@ -508,7 +530,7 @@ struct ReviewSummary {
                     if seconds > 0 { other.append(.init(record: record, seconds: seconds)) }
                 }
             }
-            guard !filter.notesOnly || !linked.isEmpty || !other.isEmpty else { return nil }
+            guard !filter.notesOnly || plan.comparisonNote != nil || !linked.isEmpty || !other.isEmpty else { return nil }
             return ReviewPlanComparison(plan: plan, window: window, linked: linked, other: other)
         }
     }
@@ -689,6 +711,9 @@ enum ReviewWriter {
                 }
                 for entry in item.other {
                     lines.append("  - 时段内的其他活动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
+                }
+                if let note = item.plan.comparisonNote, !note.isEmpty {
+                    lines += ["", "  > **对比心得**", "  >"] + reflectionQuote(note).map { "  " + $0 } + [""]
                 }
             }
         }
