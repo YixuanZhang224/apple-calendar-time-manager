@@ -22,8 +22,20 @@ trap 'rm -rf "$staging"' EXIT
 candidate="$staging/InTime.app"
 mkdir -p "$candidate/Contents/MacOS" "$candidate/Contents/Resources"
 info="$candidate/Contents/Info.plist"
+resources="$candidate/Contents/Resources"
 cp "$project/源码/Info.plist" "$info"
-cp "$project/源码/InTime.icns" "$candidate/Contents/Resources/InTime.icns"
+# Compile the same artwork into an asset catalog and include the standalone icon.
+catalog="$staging/Icons.xcassets"
+mkdir -p "$catalog"
+print -r -- '{"info":{"author":"xcode","version":1}}' > "$catalog/Contents.json"
+xcrun iconutil -c iconset "$project/源码/InTime.icns" -o "$staging/InTime.iconset"
+mv "$staging/InTime.iconset" "$catalog/InTime.appiconset"
+cp "$project/源码/InTime.appiconset.json" "$catalog/InTime.appiconset/Contents.json"
+xcrun --sdk macosx actool --compile "$resources" --platform macosx --target-device mac \
+    --minimum-deployment-target "$(plutil -extract LSMinimumSystemVersion raw "$info")" \
+    --app-icon InTime --output-partial-info-plist "$staging/IconInfo.plist" "$catalog"
+test -s "$resources/Assets.car"
+cp "$project/源码/InTime.icns" "$resources/InTime.icns"
 if [[ -n "${CALENDAR_TIME_BUNDLE_ID:-}" ]]; then
     plutil -replace CFBundleIdentifier -string "$CALENDAR_TIME_BUNDLE_ID" "$info"
 fi

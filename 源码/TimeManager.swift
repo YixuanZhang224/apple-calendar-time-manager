@@ -16,6 +16,8 @@ struct ReminderEntry: Identifiable {
     var id: String { item.calendarItemIdentifier }
     var title: String { item.title ?? "提醒事项" }
     var listID: String { item.calendar.calendarIdentifier }
+    var hasTime: Bool { item.dueDateComponents?.hour != nil }
+    var repeats: Bool { item.recurrenceRules?.isEmpty == false }
 
     var planLink: PlanReminderLink {
         PlanReminderLink(id: id, externalID: item.calendarItemExternalIdentifier, listID: listID)
@@ -36,8 +38,180 @@ struct ReminderEntry: Identifiable {
 
     var dateLabel: String {
         guard let due else { return "无日期" }
-        let components = item.dueDateComponents
-        return calendarDate(due, format: components?.hour == nil ? "M 月 d 日" : "M 月 d 日 HH:mm")
+        return calendarDate(due, format: hasTime ? "M 月 d 日 HH:mm" : "M 月 d 日")
+    }
+}
+
+enum ReminderRepeatFrequency: String, CaseIterable, Identifiable {
+    case none = "不重复"
+    case daily = "每天"
+    case weekly = "每周"
+    case monthly = "每月"
+    case yearly = "每年"
+
+    var id: Self { self }
+
+    func rule(interval: Int, weekdays: Set<Int>, through endDate: Date?) -> EKRecurrenceRule? {
+        let frequency: EKRecurrenceFrequency
+        switch self {
+        case .none: return nil
+        case .daily: frequency = .daily
+        case .weekly: frequency = .weekly
+        case .monthly: frequency = .monthly
+        case .yearly: frequency = .yearly
+        }
+        let days = self == .weekly ? weekdays.sorted().compactMap { day in
+            EKWeekday(rawValue: day).map { EKRecurrenceDayOfWeek($0) }
+        } : []
+        let end = endDate.flatMap { date in
+            localCalendar.dateInterval(of: .day, for: date).map {
+                EKRecurrenceEnd(end: $0.end.addingTimeInterval(-1))
+            }
+        }
+        return EKRecurrenceRule(recurrenceWith: frequency, interval: interval, daysOfTheWeek: days.isEmpty ? nil : days,
+                                daysOfTheMonth: nil, monthsOfTheYear: nil, weeksOfTheYear: nil,
+                                daysOfTheYear: nil, setPositions: nil, end: end)
+    }
+}
+
+struct ReminderOccurrence: Identifiable {
+    struct ID: Hashable {
+        let reminder: String
+        let date: Date
+    }
+
+    let entry: ReminderEntry
+    let due: Date
+    var id: ID { ID(reminder: entry.id, date: due) }
+    var isPreview: Bool { entry.due != due }
+    var time: String { entry.hasTime ? calendarDate(due, format: "HH:mm") : "全天" }
+    var title: String { entry.title }
+
+    static func byDay(_ entries: [ReminderEntry], in range: DateInterval) -> [Date: [ReminderOccurrence]] {
+        var days: [Date: [ReminderOccurrence]] = [:]
+        for entry in entries {
+            guard let due = entry.due else { continue }
+            let visibleDates = predictionDates(for: entry, after: due, in: range)
+            for date in [due] + visibleDates where date >= range.start && date < range.end {
+                days[localCalendar.startOfDay(for: date), default: []].append(.init(entry: entry, due: date))
+            }
+        }
+        return days.mapValues { values in
+            values.sorted {
+                if $0.due != $1.due { return $0.due < $1.due }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        }
+    }
+
+    private static func predictionDates(for entry: ReminderEntry, after due: Date, in range: DateInterval) -> [Date] {
+        guard due < range.end, let rules = entry.item.recurrenceRules, rules.count == 1,
+              let rule = rules.first, let pattern = ReminderRepeatPreview(rule) else { return [] }
+        var calendar = localCalendar
+        if entry.hasTime, let zone = entry.item.dueDateComponents?.timeZone {
+            calendar.timeZone = zone
+        }
+        if (1...7).contains(rule.firstDayOfTheWeek) { calendar.firstWeekday = rule.firstDayOfTheWeek }
+        return pattern.dates(after: due, in: range, calendar: calendar)
+    }
+}
+
+struct ReminderRepeatPreview {
+    let frequency: EKRecurrenceFrequency
+    let interval: Int
+    let weekdays: Set<Int>
+    let end: Date?
+
+    init?(_ rule: EKRecurrenceRule) {
+        let days = rule.daysOfTheWeek ?? []
+        guard rule.interval > 0, (rule.recurrenceEnd?.occurrenceCount ?? 0) == 0,
+              days.allSatisfy({ $0.weekNumber == 0 }), days.isEmpty || rule.frequency == .weekly,
+              rule.daysOfTheMonth?.isEmpty != false, rule.monthsOfTheYear?.isEmpty != false,
+              rule.weeksOfTheYear?.isEmpty != false, rule.daysOfTheYear?.isEmpty != false,
+              rule.setPositions?.isEmpty != false else { return nil }
+        frequency = rule.frequency
+        interval = rule.interval
+        weekdays = Set(days.map { $0.dayOfTheWeek.rawValue })
+        end = rule.recurrenceEnd?.endDate
+    }
+
+    func dates(after due: Date, in range: DateInterval, calendar: Calendar) -> [Date] {
+        let cutoff = min(range.end, end ?? .distantFuture)
+        guard cutoff >= range.start, cutoff > due else { return [] }
+        let dueDay = calendar.startOfDay(for: due)
+        let clock = calendar.dateComponents([.hour, .minute, .second], from: due)
+        let original = calendar.dateComponents([.year, .month, .day, .weekday], from: due)
+        var result: [Date] = []
+        var day = calendar.startOfDay(for: max(range.start, due))
+        while day <= cutoff {
+            if day > dueDay, matches(day, original: original, dueDay: dueDay, calendar: calendar),
+               let date = calendar.date(bySettingHour: clock.hour ?? 0, minute: clock.minute ?? 0,
+                                        second: clock.second ?? 0, of: day,
+                                        matchingPolicy: .nextTimePreservingSmallerComponents),
+               calendar.isDate(day, inSameDayAs: date), date >= range.start, date < range.end, date <= cutoff {
+                result.append(date)
+            }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return result
+    }
+
+    private func matches(_ day: Date, original: DateComponents, dueDay: Date, calendar: Calendar) -> Bool {
+        let date = calendar.dateComponents([.year, .month, .day, .weekday], from: day)
+        switch frequency {
+        case .daily:
+            let days = calendar.dateComponents([.day], from: dueDay, to: day).day ?? 0
+            return days % interval == 0
+        case .weekly:
+            guard let weekday = date.weekday,
+                  weekdays.isEmpty ? weekday == original.weekday : weekdays.contains(weekday),
+                  let first = calendar.dateInterval(of: .weekOfYear, for: dueDay)?.start,
+                  let current = calendar.dateInterval(of: .weekOfYear, for: day)?.start else { return false }
+            let weeks = (calendar.dateComponents([.day], from: first, to: current).day ?? 0) / 7
+            return weeks % interval == 0
+        case .monthly:
+            guard let year = date.year, let startYear = original.year,
+                  let month = date.month, let startMonth = original.month else { return false }
+            return date.day == original.day && ((year - startYear) * 12 + month - startMonth) % interval == 0
+        case .yearly:
+            guard let year = date.year, let startYear = original.year else { return false }
+            return date.month == original.month && date.day == original.day && (year - startYear) % interval == 0
+        @unknown default:
+            return false
+        }
+    }
+}
+
+struct ReminderGroups {
+    let dated: [ReminderEntry]
+    let overdue: [ReminderEntry]
+    let undated: [ReminderEntry]
+    let otherDates: [ReminderEntry]
+
+    init(_ entries: [ReminderEntry], in range: DateInterval, today: Date = .now) {
+        let startOfToday = localCalendar.startOfDay(for: today)
+        var dated: [ReminderEntry] = []
+        var overdue: [ReminderEntry] = []
+        var undated: [ReminderEntry] = []
+        var otherDates: [ReminderEntry] = []
+        for entry in entries {
+            if let due = entry.due {
+                if due >= range.start && due < range.end {
+                    dated.append(entry)
+                } else if due < startOfToday {
+                    overdue.append(entry)
+                } else {
+                    otherDates.append(entry)
+                }
+            } else {
+                undated.append(entry)
+            }
+        }
+        self.dated = dated
+        self.overdue = overdue
+        self.undated = undated
+        self.otherDates = otherDates
     }
 }
 
@@ -187,7 +361,10 @@ final class TimeManager: ObservableObject {
         }
     }
 
-    var pendingCount: Int { log.records.filter { !$0.mirrored }.count }
+    var pendingCount: Int {
+        log.records.filter { !$0.mirrored }.count
+            + (log.deletedActivities?.filter { !$0.pendingRanges.isEmpty }.count ?? 0)
+    }
     var hasCalendarAccess: Bool { calendarAccess == .fullAccess }
     var hasNotificationAccess: Bool { notificationAccess == .authorized || notificationAccess == .provisional }
 
@@ -237,6 +414,7 @@ final class TimeManager: ObservableObject {
         Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: .EKEventStoreChanged) {
                 guard let self else { return }
+                self.refreshTodayEvents()
                 await self.refreshReminders()
             }
         }
@@ -257,19 +435,24 @@ final class TimeManager: ObservableObject {
     func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil,
                planID: UUID? = nil, cycleItemID: UUID? = nil) {
         guard active == nil, focusBreak == nil else { return }
-        let now = Date.now
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        beginTimer(ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
+                                  start: .now, planID: planID, preset: preset == .custom ? .standard : preset,
+                                  customTiming: preset == .custom ? customFocusTiming : nil, cycleItemID: cycleItemID))
+    }
+
+    private func beginTimer(_ session: ActiveActivity) {
         var next = log
-        next.active = ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
-                                     start: now, planID: planID, preset: preset == .custom ? .standard : preset,
-                                     customTiming: preset == .custom ? customFocusTiming : nil,
-                                     cycleItemID: cycleItemID)
-        if saveLog(next) {
-            if isCategoryActive(category) { selectCategory(category) }
-            status = "已开始计时"
-            tickTimer()
-            updateFocusReminders()
-        }
+        next.active = session
+        next.focusBreak = nil
+        guard saveLog(next) else { return }
+        #if os(macOS)
+        completionReminder.dismiss()
+        #endif
+        if isCategoryActive(session.category) { selectCategory(session.category) }
+        status = "已开始计时"
+        tickTimer()
+        updateFocusReminders()
     }
 
     func addCategory(_ input: String) -> ActivityCategory? {
@@ -562,7 +745,12 @@ final class TimeManager: ObservableObject {
     }
 
     func startBreak() {
-        guard var rest = focusBreak, rest.clock == nil else { return }
+        guard let rest = focusBreak, rest.clock == nil else { return }
+        beginBreak(rest)
+    }
+
+    private func beginBreak(_ pending: FocusBreak) {
+        var rest = pending
         rest.clock = FocusClock(runningSince: .now)
         var next = log
         next.focusBreak = rest
@@ -573,7 +761,8 @@ final class TimeManager: ObservableObject {
         announceBreakStart(rest)
     }
 
-    private func announceBreakStart(_ rest: FocusBreak, recordedDuration: TimeInterval? = nil) {
+    private func announceBreakStart(_ rest: FocusBreak, recordedDuration: TimeInterval? = nil,
+                                    continuing previous: ActiveActivity? = nil) {
         let duration = "休息 \(rest.minutes) 分钟"
         if let recordedDuration {
             status = "已记录 \(durationText(recordedDuration)) · 开始\(duration)"
@@ -582,7 +771,8 @@ final class TimeManager: ObservableObject {
         }
         #if os(macOS)
         let detail = recordedDuration == nil ? duration : "本轮专注结束 · \(duration)"
-        showFocusCompletion(title: "休息开始", detail: detail)
+        showFocusCompletion(title: "休息开始", detail: detail,
+                            actions: previous.flatMap { completionActions(from: $0, offerBreak: false) })
         #endif
     }
 
@@ -591,6 +781,9 @@ final class TimeManager: ObservableObject {
         var next = log
         next.focusBreak = nil
         guard saveLog(next) else { return }
+        #if os(macOS)
+        completionReminder.dismiss()
+        #endif
         if completed { keepDeadlineNotificationUntil = .now.addingTimeInterval(2) }
         status = completed ? "休息结束" : "已跳过休息"
         if !completed { tickTimer() }
@@ -689,12 +882,12 @@ final class TimeManager: ObservableObject {
         #endif
         updateFocusReminders()
         if let automaticBreak {
-            announceBreakStart(automaticBreak, recordedDuration: activity.elapsed)
+            announceBreakStart(automaticBreak, recordedDuration: activity.elapsed, continuing: current)
         } else {
             status = "已记录 \(durationText(activity.elapsed))"
             #if os(macOS)
             let message = completed == nil ? "计时结束" : "本轮专注结束"
-            showFocusCompletion(title: message, detail: status)
+            showFocusCompletion(title: message, detail: status, actions: completionActions(from: current, offerBreak: true))
             #endif
         }
         mirrorPending()
@@ -702,19 +895,41 @@ final class TimeManager: ObservableObject {
         exportScheduledReports()
     }
 
-    func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "") {
+    func suggestedPastInterval(endingAt end: Date = .now) -> DateInterval {
+        let duration: TimeInterval = 30 * 60
+        let dayStart = localCalendar.startOfDay(for: end)
+        let running = active?.timer.recordedSpans(until: end) ?? []
+        let occupied = (log.records.flatMap(\.spans) + running)
+            .filter { $0.start < end && $0.end > dayStart }
+            .sorted { $0.end > $1.end }
+        var finish = end
+        for span in occupied where span.start < finish {
+            if finish.timeIntervalSince(span.end) >= 60 {
+                return DateInterval(start: max(span.end, finish.addingTimeInterval(-duration)), end: finish)
+            }
+            finish = max(dayStart, span.start)
+        }
+        if finish > dayStart {
+            return DateInterval(start: max(dayStart, finish.addingTimeInterval(-duration)), end: finish)
+        }
+        return DateInterval(start: end.addingTimeInterval(-duration), end: end)
+    }
+
+    @discardableResult
+    func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "") -> Bool {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let activity = Activity(title: text.isEmpty ? categoryName(category) : text, category: category, start: start, end: end,
                                 reflection: normalizedReflection(reflection))
-        guard validate(activity) else { return }
+        guard validate(activity) else { return false }
         var next = log
         next.records.append(activity)
         queueReports(for: [activity], in: &next)
-        guard saveLog(next) else { return }
+        guard saveLog(next) else { return false }
         status = "已记录 \(durationText(activity.elapsed))"
         mirrorPending()
         retryChangedReports()
         exportScheduledReports()
+        return true
     }
 
     func editRecord(_ original: Activity, category: ActivityCategory, title: String, from start: Date, to end: Date,
@@ -750,6 +965,24 @@ final class TimeManager: ObservableObject {
             return true
         }
         return commitRecordEdit(edited, at: index, timingChanged: calendarChanged)
+    }
+
+    @discardableResult
+    func deleteRecord(_ id: UUID) -> Bool {
+        guard let record = log.records.first(where: { $0.id == id }) else { return true }
+        var next = log
+        next.records.removeAll { $0.id == id }
+        var deletions = next.deletedActivities ?? []
+        deletions.append(ActivityDeletion(record))
+        next.deletedActivities = deletions
+        queueReports(for: [record], in: &next)
+        guard saveLog(next) else { return false }
+        if latestFinishedID == id { latestFinishedID = nil }
+        status = "已删除执行记录"
+        syncDeletedActivities()
+        retryChangedReports()
+        exportScheduledReports()
+        return true
     }
 
     func setRecordPlan(_ id: UUID, planID: UUID?) -> Bool {
@@ -819,8 +1052,11 @@ final class TimeManager: ObservableObject {
         }
         let others = log.records.filter { $0.id != activity.id }.flatMap(\.spans)
         let running = active?.timer.recordedSpans(until: .now) ?? []
-        guard !activity.overlaps(others + running) else {
-            problem = "这段时间与已有计时重叠。"
+        if let overlap = (others + running).first(where: { activity.overlaps([$0]) }) {
+            let start = calendarDate(overlap.start, format: "M 月 d 日 HH:mm:ss")
+            let sameDay = localCalendar.isDate(overlap.start, inSameDayAs: overlap.end)
+            let end = calendarDate(overlap.end, format: sameDay ? "HH:mm:ss" : "M 月 d 日 HH:mm:ss")
+            problem = "和已有计时（\(start)–\(end)）重叠。请调整起止时间。"
             return false
         }
         return true
@@ -1008,7 +1244,8 @@ final class TimeManager: ObservableObject {
     }
 
     private func mirrorPending() {
-        guard hasCalendarAccess, canWriteLog, pendingCount > 0 else { return }
+        guard hasCalendarAccess, canWriteLog else { return }
+        syncDeletedActivities()
         var next = log
         var didMirror = false
         var failed = false
@@ -1037,6 +1274,36 @@ final class TimeManager: ObservableObject {
         }
     }
 
+    private func syncDeletedActivities() {
+        guard hasCalendarAccess, canWriteLog, var deletions = log.deletedActivities,
+              deletions.contains(where: { !$0.pendingRanges.isEmpty }) else { return }
+        let sources = Set(store.sources.map(\.sourceIdentifier))
+        let calendars = store.calendars(for: .event).filter {
+            ActivityCategory.fromCalendarName($0.title) != nil
+        }
+        var changed = false
+        for index in deletions.indices where !deletions[index].pendingRanges.isEmpty {
+            let deletion = deletions[index]
+            guard deletion.calendarSourceID.map(sources.contains) ?? true else { continue }
+            let events = mirroredEvents(for: deletion.id, covering: deletion.pendingRanges, in: calendars)
+            do {
+                for event in events { try store.remove(event, span: .thisEvent, commit: false) }
+                if !events.isEmpty { try store.commit() }
+                deletions[index].pendingRanges = []
+                changed = true
+            } catch {
+                store.reset()
+                problem = "执行记录已从 InTime 删除，苹果日历中的对应记录待重试。\(error.localizedDescription)"
+                break
+            }
+        }
+        if changed {
+            var next = log
+            next.deletedActivities = deletions
+            _ = saveLog(next)
+        }
+    }
+
     private func calendar(for category: ActivityCategory, source: EKSource) throws -> EKCalendar {
         if let match = store.calendars(for: .event).first(where: {
             $0.title == category.calendarName && $0.source.sourceIdentifier == source.sourceIdentifier
@@ -1062,15 +1329,7 @@ final class TimeManager: ObservableObject {
                 && ActivityCategory.fromCalendarName($0.title) != nil
         }
         let ranges = (activity.previousRanges ?? []) + [FocusSpan(start: activity.start, end: activity.end)]
-        var existing: [String: EKEvent] = [:]
-        for range in ranges {
-            let query = store.predicateForEvents(withStart: range.start.addingTimeInterval(-60),
-                                                 end: range.end.addingTimeInterval(60), calendars: calendars)
-            for event in store.events(matching: query) where Activity.calendarID(from: event.notes) == activity.id {
-                if let identifier = event.eventIdentifier { existing[identifier] = event }
-            }
-        }
-        var unused = existing.values.sorted { $0.startDate < $1.startDate }
+        var unused = mirroredEvents(for: activity.id, covering: ranges, in: calendars)
         for (index, span) in activity.spans.enumerated() {
             let match = unused.firstIndex { CalendarRecordStamp(notes: $0.notes)?.index == index }
             let event = match.map { unused.remove(at: $0) } ?? EKEvent(eventStore: store)
@@ -1084,6 +1343,19 @@ final class TimeManager: ObservableObject {
         }
         for event in unused { try store.remove(event, span: .thisEvent, commit: false) }
         try store.commit()
+    }
+
+    private func mirroredEvents(for id: UUID, covering ranges: [FocusSpan], in calendars: [EKCalendar]) -> [EKEvent] {
+        guard !calendars.isEmpty else { return [] }
+        var existing: [String: EKEvent] = [:]
+        for range in ranges {
+            let query = store.predicateForEvents(withStart: range.start.addingTimeInterval(-60),
+                                                 end: range.end.addingTimeInterval(60), calendars: calendars)
+            for event in store.events(matching: query) where Activity.calendarID(from: event.notes) == id {
+                if let identifier = event.eventIdentifier { existing[identifier] = event }
+            }
+        }
+        return existing.values.sorted { $0.startDate < $1.startDate }
     }
 
     private func refreshReminders() async {
@@ -1114,11 +1386,15 @@ final class TimeManager: ObservableObject {
 
     @discardableResult
     func addReminder(title: String, due: Date?, notes: String = "", listID: String = "",
-                     planID: UUID? = nil) -> Bool {
+                     planID: UUID? = nil, allDay: Bool = false, recurrence: EKRecurrenceRule? = nil) -> Bool {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
         guard remindersAccess == .fullAccess else {
             problem = "请先连接苹果提醒事项。"
+            return false
+        }
+        guard recurrence == nil || due != nil else {
+            problem = "重复待办需要设置首次提醒日期。"
             return false
         }
         let linkedPlan = planID.flatMap { id in plans.first { $0.id == id } }
@@ -1140,14 +1416,21 @@ final class TimeManager: ObservableObject {
         let details = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !details.isEmpty { reminder.notes = details }
         if let due {
-            var components = localCalendar.dateComponents([.year, .month, .day, .hour, .minute], from: due)
+            let fields: Set<Calendar.Component> = allDay ? [.year, .month, .day] : [.year, .month, .day, .hour, .minute]
+            var components = localCalendar.dateComponents(fields, from: due)
             components.calendar = localCalendar
-            components.timeZone = localCalendar.timeZone
+            if !allDay { components.timeZone = localCalendar.timeZone }
             #if os(iOS)
             reminder.startDateComponents = components
+            #else
+            if recurrence != nil { reminder.startDateComponents = components }
             #endif
             reminder.dueDateComponents = components
-            reminder.addAlarm(EKAlarm(absoluteDate: components.date ?? due))
+            if let recurrence { reminder.addRecurrenceRule(recurrence) }
+            if !allDay {
+                let alarm = recurrence == nil ? EKAlarm(absoluteDate: components.date ?? due) : EKAlarm(relativeOffset: 0)
+                reminder.addAlarm(alarm)
+            }
         }
         do {
             try store.save(reminder, commit: true)
@@ -1428,15 +1711,37 @@ final class TimeManager: ObservableObject {
 
     #if os(macOS)
     func previewFocusCompletion() {
-        showFocusCompletion(title: "提醒预览", detail: "计时结束或休息开始时会显示提醒")
+        showFocusCompletion(title: "提醒预览", detail: "预览按钮不会开始计时",
+                            actions: FocusCompletionActions(nextFocus: nil, startBreak: {}, continueFocus: {}))
     }
 
     func previewFocusCompletionSound(_ sound: FocusCompletionSound) {
         completionReminder.play(sound)
     }
 
-    private func showFocusCompletion(title: String, detail: String) {
-        completionReminder.present(title: title, detail: detail, options: FocusCompletionOptions(defaults: defaults))
+    private func completionActions(from previous: ActiveActivity, offerBreak: Bool) -> FocusCompletionActions? {
+        guard let timing = previous.focusTiming, let recordID = latestFinishedID else { return nil }
+        let summary = "\(previous.title) · \(categoryName(previous.category)) · \(timing.minutes) 分钟"
+        var actions = FocusCompletionActions(nextFocus: summary, startBreak: nil, continueFocus: { [weak self] in
+            guard let self, self.active == nil, self.latestFinishedID == recordID,
+                  let recorded = self.log.records.first(where: { $0.id == recordID }) else { return }
+            self.beginTimer(ActiveActivity(title: recorded.title, category: recorded.category, start: .now,
+                                           planID: recorded.planID, preset: previous.preset,
+                                           customTiming: previous.customTiming, cycleItemID: recorded.cycleItemID))
+        })
+        if offerBreak {
+            actions.startBreak = { [weak self] in
+                guard let self, self.active == nil, self.latestFinishedID == recordID,
+                      self.focusBreak?.clock == nil else { return }
+                self.beginBreak(self.focusBreak ?? FocusBreak(minutes: timing.breakMinutes))
+            }
+        }
+        return actions
+    }
+
+    private func showFocusCompletion(title: String, detail: String, actions: FocusCompletionActions? = nil) {
+        completionReminder.present(title: title, detail: detail, options: FocusCompletionOptions(defaults: defaults),
+                                   actions: actions)
     }
 
     func focusEndFallbackRequest() -> UNNotificationRequest? {

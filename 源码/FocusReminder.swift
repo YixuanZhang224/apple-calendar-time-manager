@@ -177,6 +177,12 @@ struct FocusCompletionOptions {
     }
 }
 
+struct FocusCompletionActions {
+    let nextFocus: String?
+    var startBreak: (() -> Void)?
+    let continueFocus: () -> Void
+}
+
 @MainActor
 final class FocusCompletionReminder {
     static let quitNotificationID = "focus-completion-after-quit"
@@ -191,7 +197,8 @@ final class FocusCompletionReminder {
         playback?.play()
     }
 
-    func present(title: String, detail: String, options: FocusCompletionOptions) {
+    func present(title: String, detail: String, options: FocusCompletionOptions,
+                 actions: FocusCompletionActions? = nil) {
         if options.playsSound { play(options.sound) }
         guard options.showsPopup,
               let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
@@ -199,7 +206,7 @@ final class FocusCompletionReminder {
 
         dismiss()
         let width: CGFloat = 320
-        let height: CGFloat = 84
+        let height: CGFloat = actions == nil ? 84 : 128
         let position = screen.visibleFrame
         let frame = NSRect(x: position.maxX - width - 16, y: position.maxY - height - 16, width: width, height: height)
         let banner = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
@@ -208,6 +215,7 @@ final class FocusCompletionReminder {
         banner.isReleasedWhenClosed = false
         banner.level = .floating
         banner.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        banner.becomesKeyOnlyIfNeeded = true
         banner.hidesOnDeactivate = false
         banner.isOpaque = false
         banner.backgroundColor = .clear
@@ -215,8 +223,11 @@ final class FocusCompletionReminder {
         let theme = UserDefaults.standard.string(forKey: InTimeTheme.storageKey)
             .flatMap(InTimeTheme.init(rawValue:)) ?? .original
         banner.appearance = NSAppearance(named: theme == .original ? .aqua : .darkAqua)
-        banner.contentView = NSHostingView(rootView: FocusCompletionBanner(title: title, detail: detail, theme: theme) { [weak self] in
-            self?.dismiss()
+        banner.contentView = FocusBannerHostingView(rootView: FocusCompletionBanner(
+            title: title, detail: detail, theme: theme, actions: actions
+        ) { [weak self, weak banner] in
+            guard let self, let banner, self.panel === banner else { return }
+            self.dismiss()
         })
         panel = banner
         banner.orderFrontRegardless()
@@ -230,7 +241,7 @@ final class FocusCompletionReminder {
         }
     }
 
-    private func dismiss() {
+    func dismiss() {
         dismissTask?.cancel()
         dismissTask = nil
         panel?.orderOut(nil)
@@ -238,30 +249,59 @@ final class FocusCompletionReminder {
     }
 }
 
+private final class FocusBannerHostingView: NSHostingView<FocusCompletionBanner> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private struct FocusCompletionBanner: View {
     let title: String
     let detail: String
     let theme: InTimeTheme
+    let actions: FocusCompletionActions?
     let dismiss: () -> Void
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 14)
-        HStack(spacing: 12) {
-            Image(systemName: "timer")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(theme.palette?.alert ?? Color.accentColor)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline).foregroundStyle(theme.palette?.text ?? .primary)
-                Text(detail).font(.subheadline).foregroundStyle(theme.palette?.muted ?? .secondary)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 12) {
+                Image(systemName: "timer")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(theme.palette?.alert ?? Color.accentColor)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline).foregroundStyle(theme.palette?.text ?? .primary)
+                    Text(detail).font(.subheadline).foregroundStyle(theme.palette?.muted ?? .secondary)
+                    if let nextFocus = actions?.nextFocus {
+                        Text(nextFocus)
+                            .font(.caption).foregroundStyle(theme.palette?.muted ?? .secondary)
+                            .lineLimit(1).help(nextFocus)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").padding(5)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(theme.palette?.muted ?? .secondary)
+                .accessibilityLabel("关闭计时结束提醒")
             }
-            Spacer(minLength: 4)
-            Button(action: dismiss) {
-                Image(systemName: "xmark").padding(5)
+            if let actions {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    if let startBreak = actions.startBreak {
+                        Button("开始休息") {
+                            dismiss()
+                            startBreak()
+                        }
+                    }
+                    Button("继续专注") {
+                        dismiss()
+                        actions.continueFocus()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(theme.palette?.muted ?? .secondary)
-            .accessibilityLabel("关闭计时结束提醒")
         }
         .padding(.horizontal, 15)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -406,6 +406,18 @@ struct CategorySettings: Codable {
     }
 }
 
+struct ActivityDeletion: Codable {
+    let id: UUID
+    var pendingRanges: [FocusSpan]
+    var calendarSourceID: String?
+
+    init(_ record: Activity) {
+        id = record.id
+        pendingRanges = (record.previousRanges ?? []) + [FocusSpan(start: record.start, end: record.end)]
+        calendarSourceID = record.calendarSourceID
+    }
+}
+
 struct ActivityLog: Codable {
     var active: ActiveActivity?
     var records: [Activity] = []
@@ -418,12 +430,26 @@ struct ActivityLog: Codable {
     var dirtyReports: [PendingReview]?
     var periodSummaries: [String: String]?
     var syncReflectionsToCalendar: Bool?
+    var deletedActivities: [ActivityDeletion]?
 
     mutating func mergeCalendarRecords(_ incoming: [Activity]) -> Bool {
         var indices = Dictionary(records.enumerated().map { ($0.element.id, $0.offset) },
                                  uniquingKeysWith: { first, _ in first })
+        var deletions = deletedActivities ?? []
+        let deletedIndices = Dictionary(deletions.enumerated().map { ($0.element.id, $0.offset) },
+                                        uniquingKeysWith: { first, _ in first })
         var changed = false
         for item in incoming {
+            if let index = deletedIndices[item.id] {
+                if !deletions[index].pendingRanges.contains(where: { $0.start <= item.start && $0.end >= item.end }) {
+                    if deletions[index].pendingRanges.isEmpty {
+                        deletions[index].calendarSourceID = item.calendarSourceID
+                    }
+                    deletions[index].pendingRanges.append(FocusSpan(start: item.start, end: item.end))
+                    changed = true
+                }
+                continue
+            }
             if let index = indices[item.id] {
                 guard records[index].mirrored,
                       (item.revision ?? .distantPast) > (records[index].revision ?? .distantPast) else { continue }
@@ -438,6 +464,7 @@ struct ActivityLog: Codable {
             }
             changed = true
         }
+        if !deletions.isEmpty { deletedActivities = deletions }
         return changed
     }
 }

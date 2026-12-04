@@ -9,7 +9,9 @@
 	<key>CFBundleExecutable</key>
 	<string>CalendarTime</string>
 	<key>CFBundleIconFile</key>
-	<string>InTime.icns</string>
+	<string>InTime</string>
+	<key>CFBundleIconName</key>
+	<string>InTime</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.calendartime.mac</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -19,7 +21,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.4.36</string>
+	<string>1.4.40</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -32,7 +34,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>42</string>
+	<string>46</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>

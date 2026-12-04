@@ -193,7 +193,7 @@ struct PlanningView: View {
 
     var body: some View {
         let entries = visibleEntries
-        let due = remindersByDay(hidingScheduled: usesGrid)
+        let due = remindersByDay
         return VStack(alignment: .leading, spacing: 9) {
             toolbar
             HStack(alignment: .top, spacing: 12) {
@@ -463,17 +463,29 @@ struct PlanningView: View {
             }
             let items = manager.filteredReminders(scope: reminderScope, list: reminderList,
                                                    labels: ReminderLabels.selection(from: reminderLabels))
+            let groups = ReminderGroups(items, in: visibleRange)
             if items.isEmpty {
                 Text("当前筛选下没有未完成的提醒。").font(.callout).foregroundStyle(.secondary)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(items) { entry in reminderQueueRow(entry) }
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        reminderQueueGroup("本\(period.rawValue)到期", groups.dated)
+                        reminderQueueGroup("逾期待办", groups.overdue)
+                        reminderQueueGroup("无提醒待办", groups.undated)
+                        reminderQueueGroup("其他日期", groups.otherDates)
                     }
                 }
             }
         } else {
             Text("提醒事项未连接").font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func reminderQueueGroup(_ title: String, _ entries: [ReminderEntry]) -> some View {
+        if !entries.isEmpty {
+            Text(title).font(.caption.weight(.semibold)).padding(.top, 4)
+            ForEach(entries) { entry in reminderQueueRow(entry) }
         }
     }
 
@@ -483,7 +495,7 @@ struct PlanningView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Label(entry.title, systemImage: "line.3.horizontal").lineLimit(3)
                 Text(linked.map { "已安排 · \(calendarDate($0.start, format: "HH:mm"))" }
-                     ?? "\(entry.item.calendar.title) · \(entry.dateLabel)")
+                     ?? "\(entry.item.calendar.title) · \(entry.dateLabel)\(entry.repeats ? " · 重复" : "")")
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -506,19 +518,14 @@ struct PlanningView: View {
         .padding(6).background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 6))
     }
 
-    private func remindersByDay(hidingScheduled: Bool) -> [Date: [ReminderEntry]] {
+    private var remindersByDay: [Date: [ReminderOccurrence]] {
         guard showsPlanning else { return [:] }
-        let range = visibleRange
         let entries = manager.filteredReminders(scope: .all, list: reminderList,
                                                  labels: ReminderLabels.selection(from: reminderLabels))
-        return entries.reduce(into: [:]) { result, entry in
-            guard let due = entry.due, due >= range.start, due < range.end,
-                  !hidingScheduled || manager.planLinking(entry, on: due) == nil else { return }
-            result[localCalendar.startOfDay(for: due), default: []].append(entry)
-        }
+        return ReminderOccurrence.byDay(entries, in: visibleRange)
     }
 
-    private func agenda(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderEntry]]) -> some View {
+    private func agenda(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderOccurrence]]) -> some View {
         let ordered = entries.sorted { $0.interval.start < $1.interval.start }
         let sections = days.compactMap { day -> AgendaDay? in
             let items = ordered.compactMap { item in
@@ -559,7 +566,7 @@ struct PlanningView: View {
     private struct AgendaDay: Identifiable {
         let day: PlanningDay
         let items: [(entry: PlanningEntry, interval: DateInterval)]
-        let reminders: [ReminderEntry]
+        let reminders: [ReminderOccurrence]
 
         var id: Date { day.id }
     }
@@ -585,6 +592,7 @@ struct PlanningView: View {
             } else if let record = item.actual {
                 Button { editRecord(record) } label: { Image(systemName: "pencil") }
                     .accessibilityLabel("编辑记录 \(record.title)")
+                ScheduleDeleteButton(label: "删除执行记录 \(record.title)") { delete(.record(record)) }
             } else if let event = item.event, event.calendar?.allowsContentModifications == true {
                 ScheduleDeleteButton(label: "删除日程 \(item.title)") { delete(.event(event)) }
             }
@@ -592,23 +600,23 @@ struct PlanningView: View {
         .font(.callout).buttonStyle(.borderless)
     }
 
-    private func agendaReminder(_ reminder: ReminderEntry) -> some View {
+    private func agendaReminder(_ reminder: ReminderOccurrence) -> some View {
         HStack(spacing: 10) {
-            let time = reminder.item.dueDateComponents?.hour == nil
-                ? "全天" : reminder.due.map { calendarDate($0, format: "HH:mm") } ?? "全天"
-            Text(time)
+            let entry = reminder.entry
+            Text(reminder.time)
                 .monospacedDigit().foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
-            Image(systemName: "checklist").foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: reminder.isPreview ? "repeat" : "checklist")
+                .foregroundStyle(.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(reminder.title)
-                Text(reminder.item.calendar.title).font(.caption).foregroundStyle(.secondary)
+                Text(reminder.isPreview ? "重复预览 · \(entry.item.calendar.title)" : entry.item.calendar.title)
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button { manager.complete(reminder.item) } label: { Image(systemName: "circle") }
-                .disabled(!reminder.item.calendar.allowsContentModifications)
-                .accessibilityLabel("完成提醒 \(reminder.title)")
-            if reminder.item.calendar.allowsContentModifications {
-                ScheduleDeleteButton(label: "删除待办 \(reminder.title)") { delete(.reminder(reminder)) }
+            if !reminder.isPreview, entry.item.calendar.allowsContentModifications {
+                Button { manager.complete(entry.item) } label: { Image(systemName: "circle") }
+                    .accessibilityLabel("完成提醒 \(reminder.title)")
+                ScheduleDeleteButton(label: "删除待办 \(reminder.title)") { delete(.reminder(entry)) }
             }
         }
         .font(.callout).buttonStyle(.borderless)
@@ -624,7 +632,7 @@ struct PlanningView: View {
         dayWeekPresentation = .grid
     }
 
-    private func monthGrid(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderEntry]]) -> some View {
+    private func monthGrid(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderOccurrence]]) -> some View {
         let firstWeekday = localCalendar.component(.weekday, from: visibleRange.start)
         let leading = (firstWeekday - localCalendar.firstWeekday + 7) % 7
         let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 2), count: 7)
@@ -638,7 +646,7 @@ struct PlanningView: View {
                 ForEach(days) { day in
                     let items = entries.filter { day.clipped($0.interval) != nil }
                         .sorted { $0.interval.start < $1.interval.start }
-                    monthCell(day, items: items, dueCount: remindersByDay[day.id, default: []].count,
+                    monthCell(day, items: items, reminders: remindersByDay[day.id, default: []],
                               isDropTarget: day.id == dropDay)
                 }
             }
@@ -647,13 +655,19 @@ struct PlanningView: View {
         .background { PlanningFrameReader(region: .viewport) }
     }
 
-    private func monthCell(_ day: PlanningDay, items: [PlanningEntry], dueCount: Int, isDropTarget: Bool) -> some View {
+    private func monthCell(_ day: PlanningDay, items: [PlanningEntry], reminders: [ReminderOccurrence],
+                           isDropTarget: Bool) -> some View {
         Button { showDay(day.id) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(calendarDate(day.id, format: "d")).font(.callout.weight(.semibold))
                     .foregroundStyle(localCalendar.isDateInToday(day.id) ? Color.accentColor : .primary)
-                if dueCount > 0 {
-                    Text("待办 \(dueCount)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                if let first = reminders.first {
+                    HStack(spacing: 3) {
+                        Image(systemName: first.isPreview ? "repeat" : "checklist")
+                        Text(first.title).lineLimit(1)
+                        if reminders.count > 1 { Text("+\(reminders.count - 1)").fixedSize() }
+                    }
+                    .font(.caption2).foregroundStyle(.secondary)
                 }
                 ForEach(items.prefix(2)) { entry in
                     Text(entry.title).font(.caption2).foregroundStyle(entry.tint).lineLimit(1)
@@ -672,7 +686,8 @@ struct PlanningView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(calendarDate(day.id, format: "M 月 d 日 EEEE"))
         .accessibilityHint("打开当天网格")
-        .accessibilityValue(dueCount > 0 ? "\(items.count) 项安排，\(dueCount) 项待办" : "\(items.count) 项安排")
+        .accessibilityValue(reminders.isEmpty ? "\(items.count) 项安排" : "\(items.count) 项安排，\(reminders.count) 项待办")
+        .help(reminders.map { $0.isPreview ? "\($0.title)（重复预览）" : $0.title }.joined(separator: "\n"))
         .background { PlanningFrameReader(region: .monthDay(day.id)) }
     }
 
@@ -836,7 +851,7 @@ private struct PlanningGrid: View {
     let canStart: Bool
     let canAddPlan: Bool
     let split: Bool
-    let remindersByDay: [Date: [ReminderEntry]]
+    let remindersByDay: [Date: [ReminderOccurrence]]
     let completeReminder: (ReminderEntry) -> Void
     let reminderPreview: DateInterval?
     let create: (DateInterval) -> Void
@@ -1091,7 +1106,10 @@ private struct PlanningGrid: View {
                     .help("实际 · \(item.title) · \(planningTime(placement.interval))")
                     .accessibilityLabel("实际 · \(item.title) · \(planningTime(placement.interval))")
                     .onTapGesture(count: 2) { editRecord(record) }
-                    .contextMenu { Button("编辑计时记录…") { editRecord(record) } }
+                    .contextMenu {
+                        Button("编辑计时记录…") { editRecord(record) }
+                        Button("删除执行记录…", role: .destructive) { delete(.record(record)) }
+                    }
             } else {
                 HStack(spacing: 4) {
                     Image(systemName: "calendar").accessibilityHidden(true)
@@ -1186,7 +1204,7 @@ private struct PlanningGrid: View {
 }
 
 private struct PlanningDueCell: View {
-    let reminders: [ReminderEntry]
+    let reminders: [ReminderOccurrence]
     let complete: (ReminderEntry) -> Void
     @State private var expanded = false
 
@@ -1210,20 +1228,24 @@ private struct PlanningDueCell: View {
         }
     }
 
-    private func row(_ item: ReminderEntry, wrapping: Bool = false) -> some View {
+    private func row(_ item: ReminderOccurrence, wrapping: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 3) {
-            Button { complete(item) } label: {
-                Image(systemName: "square")
+            if item.isPreview {
+                Image(systemName: "repeat")
+                    .foregroundStyle(.secondary).accessibilityLabel("重复预览")
+            } else {
+                Button { complete(item.entry) } label: {
+                    Image(systemName: "square")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("完成待办 \(item.title)")
+                .disabled(item.entry.item.calendar?.allowsContentModifications != true)
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("完成待办 \(item.title)")
-            .disabled(item.item.calendar?.allowsContentModifications != true)
-            if item.item.dueDateComponents?.hour != nil, let due = item.due {
-                Text(calendarDate(due, format: "HH:mm"))
-                    .monospacedDigit().foregroundStyle(.secondary)
+            if item.entry.hasTime {
+                Text(item.time).monospacedDigit().foregroundStyle(.secondary)
             }
             Text(item.title).lineLimit(wrapping ? nil : 1)
-                .help(item.title)
+                .help(item.isPreview ? "\(item.title)（重复预览）" : item.title)
         }
         .font(.caption2)
     }
