@@ -184,6 +184,25 @@ struct ActiveActivity: Codable {
     var cycleItemID: UUID?
     var timer: FocusClock { clock ?? FocusClock(runningSince: start) }
     var focusTiming: FocusTiming? { customTiming ?? preset?.timing }
+
+    // Keep the session's original timestamp stable for the open reflection editor and timer actions.
+    var actualStart: Date {
+        min(start, clock?.spans.first?.start ?? clock?.runningSince ?? start)
+    }
+
+    mutating func extendStart(to earlier: Date) {
+        let original = actualStart
+        guard earlier < original else { return }
+        var timer = self.timer
+        if timer.spans.first?.start == original {
+            timer.spans[0].start = earlier
+        } else if timer.runningSince == original {
+            timer.runningSince = earlier
+        } else {
+            timer.spans.insert(FocusSpan(start: earlier, end: original), at: 0)
+        }
+        clock = timer
+    }
 }
 
 struct Activity: Identifiable, Codable {

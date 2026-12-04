@@ -439,21 +439,59 @@ final class TimeManager: ObservableObject {
         }
     }
 
+    @discardableResult
     func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil,
-               planID: UUID? = nil, cycleItemID: UUID? = nil) {
-        guard active == nil, focusBreak == nil else { return }
+               planID: UUID? = nil, cycleItemID: UUID? = nil, startedAt: Date = .now,
+               reflection: String = "") -> Bool {
+        guard active == nil, focusBreak == nil else { return false }
+        let now = Date.now
+        guard startedAt <= now else {
+            problem = "开始时间不能晚于现在。"
+            return false
+        }
         let category = currentCategory(category)
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        beginTimer(ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
-                                  start: .now, planID: planID, preset: preset == .custom ? .standard : preset,
-                                  customTiming: preset == .custom ? customFocusTiming : nil, cycleItemID: cycleItemID))
+        let session = ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
+                                     start: startedAt, planID: planID, preset: preset == .custom ? .standard : preset,
+                                     reflection: normalizedReflection(reflection),
+                                     customTiming: preset == .custom ? customFocusTiming : nil, cycleItemID: cycleItemID)
+        if let timing = session.focusTiming, now.timeIntervalSince(startedAt) >= timing.target {
+            problem = "这轮专注已到时。可以调长专注时长，或用「补记已完成」保存。"
+            return false
+        }
+        return beginTimer(session)
     }
 
-    private func beginTimer(_ session: ActiveActivity) {
+    func adjustActiveStart(to earlier: Date, forSession startedAt: Date) -> Bool {
+        guard var session = active, session.start == startedAt else {
+            problem = "这轮计时已经结束或更换。"
+            return false
+        }
+        guard earlier < session.actualStart else {
+            problem = "请填写比这轮原起点更早的时间。"
+            return false
+        }
+        session.extendStart(to: earlier)
+        if let timing = session.focusTiming, session.timer.elapsed(at: .now) >= timing.target {
+            problem = "补上这段后，本轮已达到设定时长。请选择更晚的起点。"
+            return false
+        }
+        if let draft = focusReflectionDraft { session.reflection = normalizedReflection(draft) }
+        var next = log
+        next.active = session
+        guard saveLog(next) else { return false }
+        status = "已调整当前计时起点"
+        tickTimer()
+        updateFocusReminders()
+        return true
+    }
+
+    @discardableResult
+    private func beginTimer(_ session: ActiveActivity) -> Bool {
         var next = log
         next.active = session
         next.focusBreak = nil
-        guard saveLog(next) else { return }
+        guard saveLog(next) else { return false }
         #if os(macOS)
         completionReminder.dismiss()
         #endif
@@ -461,6 +499,7 @@ final class TimeManager: ObservableObject {
         status = "已开始计时"
         tickTimer()
         updateFocusReminders()
+        return true
     }
 
     func addCategory(_ input: String) -> ActivityCategory? {

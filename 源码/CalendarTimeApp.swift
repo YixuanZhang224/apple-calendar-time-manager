@@ -2443,20 +2443,36 @@ private struct SettingsView: View {
 }
 
 private struct PastRecordForm: View {
+    private enum Mode: String {
+        case completed = "补记已完成"
+        case backdated = "补起点并计时"
+    }
+
+    private enum TimerMode: String {
+        case countUp = "正计时"
+        case countdown = "番茄倒计时"
+    }
+
     @ObservedObject var manager: TimeManager
     @Environment(\.dismiss) private var dismiss
     private let record: Activity?
+    @State private var sessionStart: Date?
     @State private var category: ActivityCategory
     @State private var title: String
     @State private var start: Date
     @State private var end: Date
     @State private var reflection: String
+    @State private var mode = Mode.completed
+    @State private var timerMode = TimerMode.countUp
+    @State private var focusPreset: FocusPreset
+    @State private var startInput = ""
     @State private var saveError: String?
     @State private var confirmingDeletion = false
 
     init(manager: TimeManager, record: Activity? = nil) {
         self.manager = manager
         self.record = record
+        _sessionStart = State(initialValue: record == nil ? manager.active?.start : nil)
         _category = State(initialValue: record?.category ?? manager.selectedCategory)
         _title = State(initialValue: record?.title ?? "")
         let range = record.map { DateInterval(start: $0.start, end: max($0.start, $0.end)) }
@@ -2464,33 +2480,69 @@ private struct PastRecordForm: View {
         _start = State(initialValue: range.start)
         _end = State(initialValue: range.end)
         _reflection = State(initialValue: record?.reflection ?? "")
+        _focusPreset = State(initialValue: manager.selectedPreset ?? .standard)
+    }
+
+    private var usesStartOnly: Bool { record == nil && mode == .backdated }
+    private var adjustsTimer: Bool { usesStartOnly && sessionStart != nil }
+    private var currentTimer: ActiveActivity? {
+        guard let sessionStart, let active = manager.active, active.start == sessionStart else { return nil }
+        return active
+    }
+    private var canStartTimer: Bool { manager.active == nil && manager.focusBreak == nil }
+    private var focusMinutes: Int { focusPreset == .custom ? manager.customFocusMinutes : focusPreset.timing.minutes }
+    private var saveDisabled: Bool {
+        guard usesStartOnly else { return end <= start }
+        return startInput.isEmpty || (adjustsTimer ? currentTimer == nil : !canStartTimer)
     }
 
     var body: some View {
         Form {
             Text(record == nil ? "补记" : "编辑记录").font(.headline)
-            TextField("工作内容", text: $title)
-            Picker("分类", selection: $category) {
-                ForEach(manager.categoriesForEditing(record?.category)) { Text(manager.categoryName($0)).tag($0) }
+            if record == nil {
+                Picker("补记方式", selection: $mode) {
+                    Text(Mode.completed.rawValue).tag(Mode.completed)
+                    Text(sessionStart == nil ? Mode.backdated.rawValue : "调整当前起点").tag(Mode.backdated)
+                }
+                .labelsHidden().pickerStyle(.segmented)
             }
-            DatePicker("开始", selection: $start, in: ...Date.now)
-            DatePicker("结束", selection: $end, in: ...Date.now)
-            if end <= start || saveError != nil {
-                Label(end <= start ? "结束时间须晚于开始时间。" : saveError ?? "", systemImage: "exclamationmark.circle")
+            if adjustsTimer {
+                if let currentTimer {
+                    LabeledContent("当前计时", value: currentTimer.title)
+                    LabeledContent("原起点", value: calendarDate(currentTimer.actualStart, format: "yyyy-MM-dd HH:mm:ss"))
+                } else {
+                    Text("这轮计时已经结束或更换。").foregroundStyle(.secondary)
+                }
+            } else {
+                TextField("工作内容", text: $title)
+                Picker("分类", selection: $category) {
+                    ForEach(manager.categoriesForEditing(record?.category)) { Text(manager.categoryName($0)).tag($0) }
+                }
+            }
+            if usesStartOnly {
+                backdatedStartFields
+            } else {
+                DatePicker("开始", selection: $start, in: ...Date.now)
+                DatePicker("结束", selection: $end, in: ...Date.now)
+            }
+            if let issue = !usesStartOnly && end <= start ? "结束时间须晚于开始时间。" : saveError {
+                Label(issue, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(.red)
             }
             if let record, record.spans.count > 1 {
                 Text("调整起止时间时，区间内的暂停仍保留。").font(.caption).foregroundStyle(.secondary)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("执行心得（选填）").font(.subheadline.weight(.medium))
-                Text("这次完成了什么？哪里卡住了？下一次可以怎么做？")
-                    .font(.caption).foregroundStyle(.secondary)
-                TextEditor(text: $reflection)
-                    .font(.body).frame(minHeight: 105)
-                    .accessibilityLabel("执行心得")
-                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+            if !adjustsTimer {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("执行心得（选填）").font(.subheadline.weight(.medium))
+                    Text("这次完成了什么？哪里卡住了？下一次可以怎么做？")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $reflection)
+                        .font(.body).frame(minHeight: 105)
+                        .accessibilityLabel("执行心得")
+                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+                }
             }
             HStack {
                 if record != nil {
@@ -2498,15 +2550,19 @@ private struct PastRecordForm: View {
                 }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存", action: save)
+                Button(adjustsTimer ? "保存起点" : (usesStartOnly ? "开始计时" : "保存"), action: save)
                 .keyboardShortcut(.defaultAction)
-                .disabled(end <= start)
+                .disabled(saveDisabled)
             }
         }
         .padding(20)
         .frame(width: 470)
         .onChange(of: start) { _, _ in saveError = nil }
         .onChange(of: end) { _, _ in saveError = nil }
+        .onChange(of: mode) { _, _ in saveError = nil }
+        .onChange(of: timerMode) { _, _ in saveError = nil }
+        .onChange(of: focusPreset) { _, _ in saveError = nil }
+        .onChange(of: startInput) { _, _ in saveError = nil }
         .alert("删除执行记录？", isPresented: $confirmingDeletion, presenting: record) { record in
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
@@ -2522,17 +2578,98 @@ private struct PastRecordForm: View {
         }
     }
 
+    private var backdatedStartFields: some View {
+        Group {
+            if !adjustsTimer {
+                Picker("计时模式", selection: $timerMode) {
+                    Text(TimerMode.countUp.rawValue).tag(TimerMode.countUp)
+                    Text(TimerMode.countdown.rawValue).tag(TimerMode.countdown)
+                }
+                .pickerStyle(.segmented)
+                if timerMode == .countdown {
+                    Picker("专注时长", selection: $focusPreset) {
+                        ForEach(FocusPreset.allCases) { preset in
+                            Text(preset == .custom ? "自定义（\(manager.customFocusMinutes) 分钟）" : "\(preset.label) 分钟")
+                                .tag(preset)
+                        }
+                    }
+                }
+            }
+            TextField("实际开始时间", text: $startInput, prompt: Text("HH:mm 或 YYYY-MM-DD HH:mm"))
+            HStack(spacing: 8) {
+                ForEach([5, 10, 15], id: \.self) { minutes in
+                    Button(adjustsTimer ? "提前 \(minutes) 分钟" : "\(minutes) 分钟前") {
+                        let reference = adjustsTimer ? currentTimer?.actualStart : Date.now
+                        guard let reference else { return }
+                        let start = reference.addingTimeInterval(Double(-minutes) * 60)
+                        startInput = calendarDate(start, format: "yyyy-MM-dd HH:mm:ss")
+                        saveError = nil
+                    }
+                }
+            }
+            .buttonStyle(.bordered).controlSize(.small)
+            .disabled(adjustsTimer && currentTimer == nil)
+            Text("只填时间时按今天计算。")
+                .font(.caption).foregroundStyle(.secondary)
+            if !adjustsTimer, timerMode == .countdown, let start = parseStartInput(at: .now), start <= .now {
+                let deadline = start.addingTimeInterval(Double(focusMinutes) * 60)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let remaining = deadline.timeIntervalSince(context.date)
+                    Text(remaining > 0 ? "剩余专注时间 \(focusTimeText(remaining, countdown: true))" : "这轮专注已到时")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            if !adjustsTimer && !canStartTimer {
+                Text("请先结束当前计时或休息。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func parseStartInput(at now: Date) -> Date? {
+        let fields = startInput.replacingOccurrences(of: "：", with: ":").split(whereSeparator: \.isWhitespace)
+        guard (1...2).contains(fields.count) else { return nil }
+        let value = fields.count == 1 ? "\(calendarDate(now)) \(fields[0])" : fields.joined(separator: " ")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = localCalendar
+        formatter.timeZone = localCalendar.timeZone
+        formatter.isLenient = false
+        for format in ["HH:mm", "H:mm", "HH:mm:ss", "H:mm:ss"] {
+            formatter.dateFormat = "yyyy-MM-dd \(format)"
+            if let date = formatter.date(from: value), formatter.string(from: date) == value {
+                return date
+            }
+        }
+        return nil
+    }
+
     private func save() {
         let saved: Bool
         if let record {
             saved = manager.editRecord(record, category: category, title: title, from: start, to: end, reflection: reflection)
+        } else if usesStartOnly {
+            guard let startedAt = parseStartInput(at: .now) else {
+                saveError = "请输入有效的时间，例如 09:30 或 \(calendarDate(.now)) 09:30。"
+                return
+            }
+            if let sessionStart {
+                saved = manager.adjustActiveStart(to: startedAt, forSession: sessionStart)
+            } else {
+                guard canStartTimer else {
+                    saveError = "请先结束当前计时或休息。"
+                    return
+                }
+                saved = manager.start(category, title: title, preset: timerMode == .countdown ? focusPreset : nil,
+                                      startedAt: startedAt, reflection: reflection)
+            }
         } else {
             saved = manager.addPast(category: category, title: title, from: start, to: end, reflection: reflection)
         }
         if saved {
             dismiss()
         } else {
-            saveError = manager.problem ?? "无法保存这条记录。"
+            saveError = manager.problem ?? (adjustsTimer ? "无法调整起点。" : "无法保存。")
             manager.problem = nil
         }
     }
