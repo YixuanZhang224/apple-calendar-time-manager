@@ -7,26 +7,147 @@ import UserNotifications
 
 private let cancelFocusMessage = "将丢弃本次计时及其中的心得，并停止这次计时的提醒。"
 
+private enum InTimeBrand {
+    static let english = "To every thing there is a season."
+    static let chinese = "凡事皆有其时。"
+}
+
+enum InTimeTheme: String, CaseIterable, Identifiable {
+    case original = "system"
+    case deepSea, nightBlue, moss, chestnut
+
+    static let storageKey = "inTimeAppearance"
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .original: return "默认（浅色）"
+        case .deepSea: return "深海青"
+        case .nightBlue: return "夜航蓝"
+        case .moss: return "苔墨绿"
+        case .chestnut: return "栗墨金"
+        }
+    }
+
+    struct Palette {
+        let background: Color
+        let surface: Color
+        let border: Color
+        let accent: Color
+        let text: Color
+        let muted: Color
+        let alert: Color
+
+        init(background: UInt32, surface: UInt32, border: UInt32, accent: UInt32,
+             text: UInt32, muted: UInt32, alert: UInt32) {
+            self.background = Color(rgb: background)
+            self.surface = Color(rgb: surface)
+            self.border = Color(rgb: border)
+            self.accent = Color(rgb: accent)
+            self.text = Color(rgb: text)
+            self.muted = Color(rgb: muted)
+            self.alert = Color(rgb: alert)
+        }
+    }
+
+    var palette: Palette? {
+        switch self {
+        case .original: return nil
+        case .deepSea:
+            return Palette(background: 0x102825, surface: 0x193831, border: 0x33544d,
+                           accent: 0x74e2cd, text: 0xeaf4f0, muted: 0xb9d0c8, alert: 0xf18383)
+        case .nightBlue:
+            return Palette(background: 0x142331, surface: 0x1c3344, border: 0x365063,
+                           accent: 0x8ed5f3, text: 0xecf3f8, muted: 0xb9cdd9, alert: 0xf18f9b)
+        case .moss:
+            return Palette(background: 0x202b22, surface: 0x2b3b2e, border: 0x425647,
+                           accent: 0xb9dca4, text: 0xeef4e8, muted: 0xbecdba, alert: 0xec8b80)
+        case .chestnut:
+            return Palette(background: 0x2c2320, surface: 0x3e2f2a, border: 0x5d4539,
+                           accent: 0xf1c38e, text: 0xfff0e1, muted: 0xdac6b8, alert: 0xf08d89)
+        }
+    }
+
+    var windowColor: Color { palette?.background ?? Color(nsColor: .windowBackgroundColor) }
+    var surfaceColor: Color { palette?.surface ?? Color(nsColor: .controlBackgroundColor) }
+}
+
+private extension Color {
+    init(rgb: UInt32) {
+        self.init(red: Double(rgb >> 16) / 255,
+                  green: Double((rgb >> 8) & 255) / 255,
+                  blue: Double(rgb & 255) / 255)
+    }
+}
+
+private struct InTimeThemeKey: EnvironmentKey {
+    static let defaultValue = InTimeTheme.original
+}
+
+extension EnvironmentValues {
+    var inTimeTheme: InTimeTheme {
+        get { self[InTimeThemeKey.self] }
+        set { self[InTimeThemeKey.self] = newValue }
+    }
+}
+
 @main
 struct CalendarTimeApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: CalendarTimeDelegate
 
     var body: some Scene {
-        Window("苹果日历时间管理", id: "main") {
+        Window("InTime", id: "main") {
             CalendarTimeWindow(appDelegate: appDelegate)
                 .environment(\.timeZone, localCalendar.timeZone)
         }
         .defaultSize(width: 920, height: 710)
+        .windowToolbarStyle(.unifiedCompact)
         .handlesExternalEvents(matching: [CalendarTimeDelegate.windowURL.absoluteString])
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于 InTime") {
+                    let paragraph = NSMutableParagraphStyle()
+                    paragraph.alignment = .center
+                    let credits = NSAttributedString(
+                        string: [InTimeBrand.english, InTimeBrand.chinese].joined(separator: "\n"),
+                        attributes: [.paragraphStyle: paragraph]
+                    )
+                    NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+                }
+            }
+        }
     }
 }
 
 private struct CalendarTimeWindow: View {
     let appDelegate: CalendarTimeDelegate
     @Environment(\.openWindow) private var openWindow
+    @AppStorage(InTimeTheme.storageKey) private var theme = InTimeTheme.original
 
     var body: some View {
-        MainView(manager: appDelegate.manager)
+        if #available(macOS 15, *) {
+            content.toolbar(removing: .title)
+        } else {
+            content.background(HiddenWindowTitle())
+        }
+    }
+
+    private var content: some View {
+        MainView(manager: appDelegate.manager, theme: $theme)
+            .toolbar {
+                let brand = ToolbarItem(placement: .navigation) {
+                    InTimeWindowBrand(theme: theme)
+                }
+                if #available(macOS 26, *) {
+                    brand.sharedBackgroundVisibility(.hidden)
+                } else {
+                    brand
+                }
+            }
+            .environment(\.inTimeTheme, theme)
+            .preferredColorScheme(theme == .original ? .light : .dark)
+            .accentColor(theme.palette?.accent)
+            .tint(theme.palette?.accent)
             .handlesExternalEvents(preferring: [CalendarTimeDelegate.windowURL.absoluteString],
                                    allowing: [CalendarTimeDelegate.windowURL.absoluteString])
             .onAppear {
@@ -36,6 +157,18 @@ private struct CalendarTimeWindow: View {
             .onOpenURL { url in
                 if url == CalendarTimeDelegate.windowURL { NSApp.activate(ignoringOtherApps: true) }
             }
+    }
+}
+
+private struct HiddenWindowTitle: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitleAttachment { TitleAttachment() }
+    func updateNSView(_ view: TitleAttachment, context: Context) {}
+
+    final class TitleAttachment: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.titleVisibility = .hidden
+        }
     }
 }
 
@@ -78,7 +211,7 @@ private final class TimerStatusMenu: NSObject {
     private let manager: TimeManager
     private let openMainWindow: () -> Void
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let idleImage = NSImage(systemSymbolName: "timer", accessibilityDescription: "苹果日历时间管理")
+    private let idleImage = NSImage(systemSymbolName: "timer", accessibilityDescription: "InTime")
     private var statusObservation: AnyCancellable?
     private var pendingSingleClick: DispatchWorkItem?
 
@@ -90,7 +223,7 @@ private final class TimerStatusMenu: NSObject {
         button?.target = self
         button?.action = #selector(statusPressed(_:))
         button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        button?.toolTip = "单击打开计时菜单，双击打开时间管理"
+        button?.toolTip = "单击打开计时菜单，双击打开 InTime"
         idleImage?.isTemplate = true
         statusObservation = manager.$menuBarTitle.sink { [weak self] title in
             self?.updateTitle(title)
@@ -102,7 +235,7 @@ private final class TimerStatusMenu: NSObject {
         button.title = title
         button.image = title.isEmpty ? idleImage : nil
         button.imagePosition = title.isEmpty ? .imageOnly : .noImage
-        button.setAccessibilityLabel(title.isEmpty ? "苹果日历时间管理" : title)
+        button.setAccessibilityLabel(title.isEmpty ? "InTime" : title)
     }
 
     @objc private func statusPressed(_ sender: NSStatusBarButton) {
@@ -159,7 +292,7 @@ private final class TimerStatusMenu: NSObject {
             menu.addItem(action("开始番茄倒计时", #selector(startPomodoro)))
         }
         menu.addItem(.separator())
-        menu.addItem(action("打开时间管理", #selector(openWindow)))
+        menu.addItem(action("打开 InTime", #selector(openWindow)))
         menu.addItem(action("退出", #selector(quit), key: "q"))
         button.highlight(true)
         defer { button.highlight(false) }
@@ -238,8 +371,8 @@ enum ScheduledDeletion {
 
 private struct MainView: View {
     @ObservedObject var manager: TimeManager
+    @Binding var theme: InTimeTheme
     @State private var screen = Screen.today
-    @State private var showingCalendarSetup = false
     @State private var addingRecord = false
     @State private var addingReminder = false
     @State private var pendingDeletion: ScheduledDeletion?
@@ -251,6 +384,9 @@ private struct MainView: View {
     @State private var editingReflection: UUID?
     @State private var editingPlan: WorkPlan?
     @State private var planDay = Date.now
+    @AppStorage("planningPeriod") private var planningPeriod = PlanningView.initialPeriod
+    @State private var planningQueuePage: PlanningQueuePage?
+    @State private var planningQueueOverride: Bool?
     @State private var showingCategoryManager = false
     @Environment(\.controlActiveState) private var controlState
 
@@ -259,53 +395,42 @@ private struct MainView: View {
             header
             Divider()
             if screen == .planning {
-                PlanningView(manager: manager, date: $planDay, delete: { pendingDeletion = $0 },
+                PlanningView(manager: manager, date: $planDay, period: $planningPeriod, queuePage: $planningQueuePage,
+                             queueOverride: $planningQueueOverride, delete: { pendingDeletion = $0 },
                              editRecord: { editingRecord = $0 }) {
                     editingPlan = $0
                 }
+            } else if screen == .review {
+                ReviewView(manager: manager) { editingRecord = $0 }
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         Group {
                             switch screen {
                             case .today: today
-                            case .planning: EmptyView()
-                            case .review: ReviewView(manager: manager) { editingRecord = $0 }
-                            case .settings: SettingsView(manager: manager)
+                            case .planning, .review: EmptyView()
+                            case .settings: SettingsView(manager: manager, theme: $theme)
                             }
                         }
                         .frame(maxWidth: 1050)
                         .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 30)
-                        .padding(.vertical, 24)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 16)
                     }
                     .onChange(of: editingReflection) { _, value in
                         if let value { proxy.scrollTo(value, anchor: .center) }
                     }
                 }
             }
-            if !manager.status.isEmpty || manager.pendingCount > 0 {
-                Divider()
-                HStack(spacing: 12) {
-                    if !manager.status.isEmpty { Text(manager.status) }
-                    Spacer()
-                    if manager.pendingCount > 0 {
-                        Button("\(manager.pendingCount) 条待同步") { screen = .settings }
-                            .buttonStyle(.borderless)
-                    }
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 30)
-                .padding(.vertical, 9)
-            }
+            Divider()
+            footer
         }
         .frame(minWidth: 720, minHeight: 570)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(theme.windowColor)
         .onChange(of: controlState) { _, state in
             if state == .key { manager.refresh() }
         }
-        .alert("时间管理", isPresented: Binding(
+        .alert("InTime", isPresented: Binding(
             get: { manager.problem != nil }, set: { if !$0 { manager.problem = nil } }
         )) {
             Button("好") { manager.problem = nil }
@@ -326,28 +451,6 @@ private struct MainView: View {
         } message: { item in
             Text(item.message)
         }
-        .onAppear {
-            if manager.offerCalendarSetupOnce() { showingCalendarSetup = true }
-        }
-        .sheet(isPresented: $showingCalendarSetup) {
-            VStack(alignment: .leading, spacing: 13) {
-                Text("连接苹果日历和提醒事项").font(.headline)
-                Text("显示计划日程和未完成的提醒，并把计时记录写入分类日历。macOS 会分别请你确认日历与提醒事项的访问权限。")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Spacer()
-                    Button("稍后") { showingCalendarSetup = false }.keyboardShortcut(.cancelAction)
-                    Button("连接") {
-                        showingCalendarSetup = false
-                        manager.connectCalendarServices()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
-            }
-            .padding(20)
-            .frame(width: 420)
-        }
         .sheet(isPresented: $addingRecord) { PastRecordForm(manager: manager) }
         .sheet(isPresented: $addingReminder) { ReminderForm(manager: manager) }
         .sheet(item: $editingRecord) { PastRecordForm(manager: manager, record: $0) }
@@ -359,32 +462,69 @@ private struct MainView: View {
 
     private var header: some View {
         HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("时间管理").font(.system(size: 27, weight: .semibold))
-                Text(calendarDate(.now, format: "M 月 d 日 EEEE"))
-                    .foregroundStyle(.secondary)
-                    .font(.subheadline)
-            }
+            Text(calendarDate(.now, format: "M 月 d 日 EEEE"))
+                .foregroundStyle(.secondary)
+                .font(.callout)
             Spacer()
             Picker("视图", selection: $screen) {
                 ForEach(Screen.allCases) { item in Text(item.rawValue).tag(item) }
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 288)
-            .controlSize(.large)
+            .frame(width: 252)
         }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 8)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                if !manager.status.isEmpty {
+                    Text(manager.status)
+                        .lineLimit(1)
+                        .help(manager.status)
+                }
+                if manager.pendingCount > 0 {
+                    Button("\(manager.pendingCount) 条待同步") { screen = .settings }
+                        .buttonStyle(.borderless)
+                        .fixedSize()
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                Text(InTimeBrand.english)
+                Text(InTimeBrand.chinese)
+            }
+            .fixedSize()
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 0)
+                .frame(minWidth: 0, maxWidth: .infinity)
+        }
+        .font(.footnote)
+        .foregroundStyle(theme.palette?.muted ?? .secondary)
         .padding(.horizontal, 30)
-        .padding(.vertical, 17)
+        .padding(.vertical, 9)
     }
 
     private var today: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let today = Date.now
+        let items = manager.cyclePlanItems(for: .day, date: today)
+        let durations = items.isEmpty ? [:] : ReviewSummary(period: .day, date: today, records: manager.log.records)
+            .cycleDurations(with: manager.plans)
+        return VStack(alignment: .leading, spacing: 18) {
             timerCard
+            CyclePlanCard(manager: manager, cycle: .day, date: today, items: items, actuals: durations) {
+                planDay = today
+                planningPeriod = .day
+                planningQueuePage = nil
+                planningQueueOverride = true
+                screen = .planning
+            }
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 18) {
                     planCard
-                    remindersCard
+                    if manager.remindersAccess == .fullAccess { remindersCard }
                 }
                 .frame(maxWidth: .infinity)
                 activityCard.frame(maxWidth: .infinity)
@@ -411,7 +551,9 @@ private struct MainView: View {
             HStack {
                 Text("计划时段").font(.headline)
                 Spacer()
-                Button("打开规划", systemImage: "calendar") { screen = .planning }
+                Button("打开时间安排", systemImage: "calendar") {
+                    screen = .planning
+                }
             }
             HStack(spacing: 8) {
                 PlanningDatePicker(label: "计划日期", selection: $planDay)
@@ -421,7 +563,12 @@ private struct MainView: View {
                 HStack(spacing: 9) {
                     Text("\(calendarDate(plan.start, format: "HH:mm"))–\(calendarDate(plan.end, format: "HH:mm"))")
                         .monospacedDigit().foregroundStyle(.secondary)
-                    Text(plan.title)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(plan.title)
+                        if let notes = plan.notes {
+                            Text(notes).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
                     Spacer()
                     Button { editingPlan = plan } label: { Image(systemName: "pencil") }
                         .accessibilityLabel("编辑计划 \(plan.title)").buttonStyle(.borderless)
@@ -435,32 +582,32 @@ private struct MainView: View {
             if plans.isEmpty {
                 Text("这一天还没有计划时段。").foregroundStyle(.secondary)
             }
-            Divider()
-            HStack {
-                Text("苹果日历").font(.subheadline.weight(.semibold))
-                Spacer()
-                Button("打开日历", systemImage: "arrow.up.right") { openSystemApp("Calendar") }
-                    .buttonStyle(.borderless)
-            }
-            if !manager.hasCalendarAccess {
-                Button("连接苹果日历") { manager.requestCalendar() }
-            } else if manager.plannedEvents.isEmpty {
-                Text("今天没有日历日程。").foregroundStyle(.secondary)
-            } else {
-                ForEach(Array(manager.plannedEvents.enumerated()), id: \.offset) { _, event in
-                    HStack(alignment: .top, spacing: 9) {
-                        Text(event.isAllDay ? "全天" : calendarDate(event.startDate, format: "HH:mm"))
-                            .monospacedDigit().foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
-                        Text(event.title ?? "日程")
-                        Spacer()
-                        Button {
-                            manager.start(manager.selectedCategory, title: event.title ?? "日程", preset: manager.selectedPreset)
-                        } label: { Image(systemName: "play.circle.fill") }
-                        .accessibilityLabel("开始计时 \(event.title ?? "日程")")
-                        .buttonStyle(.borderless).disabled(!canStart)
-                        if event.calendar?.allowsContentModifications == true {
-                            ScheduleDeleteButton(label: "删除日程 \(event.title ?? "日程")") {
-                                pendingDeletion = .event(event)
+            if manager.hasCalendarAccess {
+                Divider()
+                HStack {
+                    Text("苹果日历").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("打开日历", systemImage: "arrow.up.right") { openSystemApp("Calendar") }
+                        .buttonStyle(.borderless)
+                }
+                if manager.plannedEvents.isEmpty {
+                    Text("今天没有日历日程。").foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(manager.plannedEvents.enumerated()), id: \.offset) { _, event in
+                        HStack(alignment: .top, spacing: 9) {
+                            Text(event.isAllDay ? "全天" : calendarDate(event.startDate, format: "HH:mm"))
+                                .monospacedDigit().foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+                            Text(event.title ?? "日程")
+                            Spacer()
+                            Button {
+                                manager.start(manager.selectedCategory, title: event.title ?? "日程", preset: manager.selectedPreset)
+                            } label: { Image(systemName: "play.circle.fill") }
+                            .accessibilityLabel("开始计时 \(event.title ?? "日程")")
+                            .buttonStyle(.borderless).disabled(!canStart)
+                            if event.calendar?.allowsContentModifications == true {
+                                ScheduleDeleteButton(label: "删除日程 \(event.title ?? "日程")") {
+                                    pendingDeletion = .event(event)
+                                }
                             }
                         }
                     }
@@ -476,16 +623,12 @@ private struct MainView: View {
             HStack {
                 Text("今日安排与提醒").font(.headline)
                 Spacer()
-                if manager.remindersAccess == .fullAccess {
-                    Button("添加待办", systemImage: "plus") { addingReminder = true }
-                        .keyboardShortcut("r", modifiers: [.command, .shift])
-                }
+                Button("添加待办", systemImage: "plus") { addingReminder = true }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
                 Button("打开提醒事项", systemImage: "arrow.up.right") { openSystemApp("Reminders") }
                     .buttonStyle(.borderless)
             }
-            if manager.remindersAccess != .fullAccess {
-                Button("连接提醒事项") { manager.requestReminders() }
-            } else {
+            Group {
                 HStack {
                     ReminderFilterButton(manager: manager, scope: $reminderScope, list: $reminderList, storedLabels: $reminderLabels)
                     Text(reminderScope.rawValue).font(.caption).foregroundStyle(.secondary)
@@ -695,6 +838,26 @@ private struct CategoryManagerView: View {
     }
 }
 
+private struct InTimeWindowBrand: View {
+    let theme: InTimeTheme
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 25, height: 25)
+                .accessibilityHidden(true)
+            Text("InTime")
+                .font(.headline)
+                .foregroundStyle(theme.palette?.accent ?? .primary)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct FocusCard: View {
     @ObservedObject var manager: TimeManager
     @Binding var title: String
@@ -702,6 +865,7 @@ private struct FocusCard: View {
     let addRecord: () -> Void
     let writeReflection: (Activity) -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.inTimeTheme) private var theme
     @State private var cancellingStart: Date?
     @State private var writingReflectionFor: Date?
 
@@ -713,11 +877,15 @@ private struct FocusCard: View {
     }
     private var elapsed: TimeInterval { clock?.elapsed(at: manager.timerNow) ?? 0 }
     private var paused: Bool { clock != nil && clock?.runningSince == nil }
-    private var paper: Color { tone(light: 0xf9f7ef, dark: 0x17231f) }
-    private var ink: Color { tone(light: 0x172c26, dark: 0xf2f5ef) }
-    private var muted: Color { tone(light: 0x4c6258, dark: 0xb3c5ba) }
+    private var paper: Color { theme.palette?.surface ?? tone(light: 0xf9f7ef, dark: 0x17231f) }
+    private var ink: Color { theme.palette?.text ?? tone(light: 0x172c26, dark: 0xf2f5ef) }
+    private var muted: Color { theme.palette?.muted ?? tone(light: 0x4c6258, dark: 0xb3c5ba) }
+    private var border: Color { theme.palette?.border ?? tone(light: 0xdddcd2, dark: 0x3a4b43) }
+    private var actionColor: Color { theme.palette?.accent ?? tone(light: 0x244f41, dark: 0xa8d7bf) }
+    private var actionText: Color { theme.palette?.background ?? tone(light: 0xfffdf5, dark: 0x12271d) }
     private var accent: Color {
-        isRest ? tone(light: 0x9a693a, dark: 0xd1a875) : tone(light: 0x3e7961, dark: 0x8ec9a9)
+        if isRest { return theme.palette?.alert ?? tone(light: 0x9a693a, dark: 0xd1a875) }
+        return theme.palette?.accent ?? tone(light: 0x3e7961, dark: 0x8ec9a9)
     }
 
     var body: some View {
@@ -730,7 +898,7 @@ private struct FocusCard: View {
                     if target != nil, !isRest {
                         Text("第 \(manager.roundNumber) / 4 轮").font(.caption.weight(.medium))
                             .padding(.horizontal, 9).padding(.vertical, 5)
-                            .background(tone(light: 0xeeeee4, dark: 0x24362e), in: Capsule())
+                            .background(theme.palette?.background ?? tone(light: 0xeeeee4, dark: 0x24362e), in: Capsule())
                     }
                     Button("管理分类", systemImage: "slider.horizontal.3", action: manageCategories)
                         .buttonStyle(.borderless)
@@ -794,7 +962,7 @@ private struct FocusCard: View {
                     } else if let active = manager.active {
                         Button("结束并记录") { manager.finish() }
                         if writingReflectionFor != active.start {
-                            Button("即时心得", systemImage: "square.and.pencil") {
+                            Button("执行心得", systemImage: "square.and.pencil") {
                                 writingReflectionFor = active.start
                             }
                             .buttonStyle(.borderless)
@@ -820,7 +988,7 @@ private struct FocusCard: View {
         .padding(.horizontal, 24).padding(.vertical, 20)
         .foregroundStyle(ink)
         .background(paper, in: RoundedRectangle(cornerRadius: 18))
-        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(tone(light: 0xdddcd2, dark: 0x3a4b43)).allowsHitTesting(false) }
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(border).allowsHitTesting(false) }
         .alert("取消本次计时？", isPresented: Binding(
             get: { cancellingStart != nil }, set: { if !$0 { cancellingStart = nil } }
         ), presenting: cancellingStart) { start in
@@ -838,7 +1006,7 @@ private struct FocusCard: View {
         let phase = idle ? (target == nil ? "准备计时" : "准备专注")
             : (paused ? "已暂停" : (isRest ? (clock == nil ? "专注完成" : "休息中") : "专注中"))
         return ZStack {
-            Circle().stroke(tone(light: 0xdce7da, dark: 0x344b40), lineWidth: 7)
+            Circle().stroke(theme.palette?.border ?? tone(light: 0xdce7da, dark: 0x344b40), lineWidth: 7)
             Circle().trim(from: 0, to: progress).stroke(accent, style: StrokeStyle(lineWidth: 7, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             VStack(spacing: 6) {
@@ -858,16 +1026,13 @@ private struct FocusCard: View {
         Button(action: action) {
             Label(title, systemImage: icon).font(.callout.weight(.semibold))
                 .padding(.horizontal, 16).padding(.vertical, 8)
-                .foregroundStyle(tone(light: 0xfffdf5, dark: 0x12271d))
-                .background(tone(light: 0x244f41, dark: 0xa8d7bf), in: RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(actionText)
+                .background(actionColor, in: RoundedRectangle(cornerRadius: 8))
         }.buttonStyle(.plain)
     }
 
-    private func tone(light: Int, dark: Int) -> Color {
-        let hex = scheme == .dark ? dark : light
-        return Color(red: Double(hex >> 16) / 255,
-                     green: Double((hex >> 8) & 255) / 255,
-                     blue: Double(hex & 255) / 255)
+    private func tone(light: UInt32, dark: UInt32) -> Color {
+        Color(rgb: scheme == .dark ? dark : light)
     }
 
     private func begin() {
@@ -884,15 +1049,15 @@ private struct FocusReflectionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("即时心得").font(.caption.weight(.semibold))
+                Text("执行心得").font(.caption.weight(.semibold))
                 Spacer()
                 Button("完成") {
                     if manager.saveFocusReflection() { close() }
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("完成即时心得")
+                .accessibilityLabel("完成执行心得")
             }
-            FocusReflectionTextArea(initialText: manager.focusReflectionText) { text in
+            NoteTextArea(initialText: manager.focusReflectionText, label: "执行心得内容") { text in
                 manager.updateFocusReflectionDraft(text, startedAt: startedAt)
             }
             .frame(height: 90)
@@ -901,8 +1066,10 @@ private struct FocusReflectionEditor: View {
     }
 }
 
-private struct FocusReflectionTextArea: NSViewRepresentable {
+private struct NoteTextArea: NSViewRepresentable {
     let initialText: String
+    let label: String
+    var focusesOnAppear = true
     let onChange: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -920,18 +1087,20 @@ private struct FocusReflectionTextArea: NSViewRepresentable {
         textView.insertionPointColor = .textColor
         textView.textContainerInset = NSSize(width: 6, height: 6)
         textView.string = initialText
-        textView.setAccessibilityLabel("即时心得内容")
+        textView.setAccessibilityLabel(label)
         textView.delegate = context.coordinator
-        DispatchQueue.main.async { [weak textView] in
-            guard let textView, let window = textView.window else { return }
-            window.makeFirstResponder(textView)
-            textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
+        if focusesOnAppear {
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, let window = textView.window else { return }
+                window.makeFirstResponder(textView)
+                textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
+            }
         }
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        // The text view owns its text and selection while the timer refreshes.
+        // Keep native text and selection stable when the surrounding view refreshes.
         context.coordinator.onChange = onChange
     }
 
@@ -1154,6 +1323,18 @@ private struct ActivityPlanLinkForm: View {
 }
 
 private struct ReviewView: View {
+    private enum Section: String, Identifiable {
+        case overview = "概览"
+        case distribution = "按类别分布"
+        case trend = "每日分类趋势"
+        case plan = "同期计划"
+        case summary = "总结"
+        case comparison = "计划与实际"
+        case timeline = "时间轴"
+
+        var id: Self { self }
+    }
+
     private enum CategoryScope: String, CaseIterable, Identifiable {
         case all = "全部"
         case work = "工作"
@@ -1173,6 +1354,8 @@ private struct ReviewView: View {
     @State private var trendSelection: TrendSelection?
     @State private var showingCategories = false
     @State private var editingReflection: UUID?
+    @State private var hoveredSection: Section?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var customCategories: Set<ActivityCategory>? {
         guard !categorySelection.isEmpty,
@@ -1204,22 +1387,58 @@ private struct ReviewView: View {
         let plans = detail.comparisons(with: manager.plans)
         let unplanned = detail.unplannedRecords(in: manager.plans)
         let singleDay = period == .day || trendSelection != nil
+        let cycle = PlanCycle(period)
+        let cycleItems = manager.cyclePlanItems(for: cycle, date: date)
+            .filter { includedCategories?.contains($0.category) ?? true }
+        let hasDistribution = !summary.records.isEmpty
+        let hasTrend = period != .day
+        let hasCycle = !cycleItems.isEmpty
+        let hasComparison = !plans.isEmpty || !unplanned.isEmpty
+        let hasTimeline = !detail.records.isEmpty
+        let sections: [Section?] = [.overview, hasDistribution ? .distribution : nil, hasTrend ? .trend : nil,
+                                    hasCycle ? .plan : nil, .summary, hasComparison ? .comparison : nil,
+                                    hasTimeline ? .timeline : nil]
 
-        VStack(alignment: .leading, spacing: 18) {
-            toolbar
-            categoryFilter
-            if !summary.records.isEmpty { distribution(summary) }
-            if period != .day {
-                trend(summary)
-            }
-            if !plans.isEmpty || !unplanned.isEmpty {
-                planComparison(plans, unplanned: unplanned, detail: detail, singleDay: singleDay)
-            }
-            if detail.records.isEmpty {
-                Text(emptyMessage)
-                    .font(.headline).padding(18).cardBackground()
-            } else {
-                timeline(detail, unplanned: Set(unplanned.map(\.id)), singleDay: singleDay)
+        ScrollViewReader { proxy in
+            HStack(alignment: .top, spacing: 0) {
+                reviewNavigation(sections.compactMap { $0 }) { section in
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                        proxy.scrollTo(section, anchor: .top)
+                    }
+                }
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            toolbar
+                            categoryFilter
+                        }
+                        .id(Section.overview)
+                        if hasDistribution { distribution(summary).id(Section.distribution) }
+                        if hasTrend { trend(summary).id(Section.trend) }
+                        if hasCycle {
+                            CyclePlanCard(manager: manager, cycle: cycle, date: date, items: cycleItems,
+                                          actuals: summary.cycleDurations(with: manager.plans))
+                                .id(Section.plan)
+                        }
+                        PeriodSummaryCard(manager: manager, period: period, date: date)
+                            .id(Section.summary)
+                        if hasComparison {
+                            planComparison(plans, unplanned: unplanned, detail: detail, singleDay: singleDay)
+                                .id(Section.comparison)
+                        }
+                        if hasTimeline {
+                            timeline(detail, unplanned: Set(unplanned.map(\.id)), singleDay: singleDay)
+                                .id(Section.timeline)
+                        } else {
+                            Text(emptyMessage).font(.headline).padding(18).cardBackground()
+                        }
+                    }
+                    .frame(maxWidth: 1050)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                }
             }
         }
         .onChange(of: period) { _, _ in trendSelection = nil }
@@ -1229,11 +1448,46 @@ private struct ReviewView: View {
                 trendSelection = TrendSelection(date: selection.date, category: nil)
             }
         }
-        .onChange(of: includedCategories) { _, categories in
+        .onChange(of: summary.categories.map(\.category)) { _, categories in
             if let selection = trendSelection, let category = selection.category,
-               categories?.contains(category) == false {
+               !categories.contains(category) {
                 trendSelection = TrendSelection(date: selection.date, category: nil)
             }
+        }
+    }
+
+    private func reviewNavigation(_ sections: [Section], jump: @escaping (Section) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(sections) { section in
+                Button {
+                    jump(section)
+                } label: {
+                    Text(navigationTitle(section))
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(hoveredSection == section ? Color.accentColor.opacity(0.11) : .clear,
+                                    in: .rect(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("跳转到该章节")
+                .onHover { hoveredSection = $0 ? section : nil }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 12)
+        .frame(width: 131, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("复盘章节")
+    }
+
+    private func navigationTitle(_ section: Section) -> String {
+        switch section {
+        case .plan: return PlanCycle(period).title
+        case .summary: return period.summaryTitle
+        default: return section.rawValue
         }
     }
 
@@ -1408,6 +1662,10 @@ private struct ReviewView: View {
                         Text("\(calendarDate(item.window.start, format: format))–\(calendarDate(item.window.end, format: endFormat))")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
+                    if let notes = item.plan.notes {
+                        Text("计划备注").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        Text(notes).font(.callout).textSelection(.enabled)
+                    }
                     HStack(alignment: .top, spacing: 20) {
                         planMetric("计划时长", durationText(item.window.duration))
                         planMetric(notesOnly ? "有执行心得的实际时长" : "实际时长", durationText(item.actual))
@@ -1474,6 +1732,10 @@ private struct ReviewView: View {
                 Text(durationText(summary.total)).font(.system(size: 28, weight: .semibold))
                 Text("\(summary.records.count) 段记录").foregroundStyle(.secondary)
             }
+            if includedCategories == nil, summary.total > 0 {
+                ReviewGroupChart(groups: summary.groupDurations(groupFor: manager.reviewGroup), total: summary.total)
+                Divider()
+            }
             ForEach(summary.categories) { row in
                 HStack(spacing: 10) {
                     CategoryDot(category: row.category)
@@ -1506,6 +1768,12 @@ private struct ReviewView: View {
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("每日分类趋势").font(.headline)
+                if let category = trendSelection?.category {
+                    Label(manager.categoryName(category), systemImage: "square.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color(nsColor: colorForCategory(category)))
+                        .accessibilityLabel("对比类别：\(manager.categoryName(category))")
+                }
                 Spacer()
                 Menu("选日期") {
                     ForEach(days) { day in
@@ -1548,11 +1816,173 @@ private struct ReviewView: View {
                     }
                 }
             } else {
-                Text("点日期查看当天记录，点色块只看该类别。")
+                Text("点日期查看当天记录，点色块对比该类别在各天的时长。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(16).cardBackground()
+    }
+}
+
+private struct CyclePlanCard: View {
+    let manager: TimeManager
+    let cycle: PlanCycle
+    let date: Date
+    let items: [CyclePlanItem]
+    let actuals: [UUID: TimeInterval]
+    var open: (() -> Void)?
+
+    var body: some View {
+        let compact = open != nil
+        let visibleItems = items.prefix(compact ? 4 : items.count)
+        let schedule = items.isEmpty ? [:] : manager.cyclePlanSchedule
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(compact ? "今天的计划" : cycle.title).font(.headline)
+                Spacer()
+                if let open {
+                    Button(items.count > visibleItems.count ? "查看全部 \(items.count) 项" : "打开日计划",
+                           systemImage: "arrow.up.right", action: open)
+                        .buttonStyle(.borderless)
+                }
+            }
+            if items.isEmpty {
+                Text("今天还没有日计划。").foregroundStyle(.secondary)
+            } else {
+                ForEach(visibleItems) { item in
+                    CyclePlanItemDetails(item: item, categoryName: manager.categoryName(item.category),
+                                         blocks: schedule[item.id, default: []], date: date,
+                                         actual: actuals[item.id, default: 0], compact: compact)
+                    if item.id != visibleItems.last?.id { Divider() }
+                }
+            }
+        }
+        .padding(16).cardBackground()
+    }
+}
+
+private struct PeriodSummaryCard: View {
+    @ObservedObject var manager: TimeManager
+    let period: ReviewPeriod
+    let date: Date
+    @State private var editing = false
+
+    var body: some View {
+        let note = manager.periodSummary(for: period, date: date)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(period.summaryTitle).font(.headline)
+                Spacer()
+                Button(note == nil ? "写总结" : "编辑总结", systemImage: "square.and.pencil") { editing = true }
+                    .buttonStyle(.borderless)
+            }
+            if let note {
+                Text(note).font(.callout).textSelection(.enabled)
+            }
+        }
+        .padding(16)
+        .cardBackground()
+        .sheet(isPresented: $editing) {
+            PeriodSummaryEditor(manager: manager, period: period, date: date, initialNote: note ?? "")
+        }
+    }
+}
+
+private struct PeriodSummaryEditor: View {
+    let manager: TimeManager
+    let period: ReviewPeriod
+    let date: Date
+    let initialNote: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: String
+    @State private var error: String?
+
+    init(manager: TimeManager, period: ReviewPeriod, date: Date, initialNote: String) {
+        self.manager = manager
+        self.period = period
+        self.date = date
+        self.initialNote = initialNote
+        _draft = State(initialValue: initialNote)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(period.summaryTitle).font(.title3.weight(.semibold))
+            Text(period.label(at: date)).font(.callout).foregroundStyle(.secondary)
+            NoteTextArea(initialText: initialNote, label: "\(period.summaryTitle)内容") { draft = $0 }
+                .frame(minHeight: 175)
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存总结") {
+                    if manager.savePeriodSummary(draft, for: period, date: date) {
+                        dismiss()
+                    } else {
+                        error = manager.problem
+                        manager.problem = nil
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines) == initialNote)
+            }
+        }
+        .padding(20)
+        .frame(width: 500, height: 300)
+    }
+}
+
+private struct ReviewGroupChart: View {
+    let groups: [ReviewGroupDuration]
+    let total: TimeInterval
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("工作与休息占比").font(.subheadline.weight(.medium))
+            GeometryReader { geometry in
+                HStack(spacing: 0) {
+                    ForEach(groups) { row in
+                        Rectangle().fill(color(for: row.group))
+                            .frame(width: geometry.size.width * row.seconds / total)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+            .frame(height: 10)
+            .accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { legend }
+                VStack(alignment: .leading, spacing: 5) { legend }
+            }
+        }
+    }
+
+    private var legend: some View {
+        ForEach(groups) { row in
+            HStack(spacing: 5) {
+                Circle().fill(color(for: row.group)).frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(row.group.rawValue).fontWeight(.medium)
+                Text(durationText(row.seconds)).foregroundStyle(.secondary)
+                Text((row.seconds / total).formatted(.percent.precision(.fractionLength(0...1))))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .fixedSize()
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func color(for group: ReviewCategoryGroup) -> Color {
+        switch group {
+        case .work: return .teal
+        case .rest: return .orange
+        case .ungrouped: return .gray
+        }
     }
 }
 
@@ -1621,29 +2051,35 @@ private struct ReviewTrendChart: View {
     }
 
     var body: some View {
+        if days.count > 7 {
+            ScrollView(.horizontal) {
+                chart.frame(minWidth: CGFloat(days.count) * 50 + 48)
+            }
+        } else {
+            chart
+        }
+    }
+
+    private var chart: some View {
         let labels = days.map { label($0.date) }
-        let ticks = labels.count <= 7 ? labels : stride(from: 0, to: labels.count, by: 5).map { labels[$0] }
-        Chart {
+        return Chart {
             if let selection {
                 RuleMark(x: .value("所选日期", label(selection.date)))
                     .foregroundStyle(.secondary.opacity(0.5)).accessibilityHidden(true)
             }
             ForEach(days) { day in
                 ForEach(segments(for: day)) { segment in
-                    BarMark(x: .value("日期", label(day.date)),
-                            yStart: .value("小时", segment.lower),
-                            yEnd: .value("小时", segment.upper))
-                        .foregroundStyle(Color(nsColor: colorForCategory(segment.row.category)))
-                        .opacity(opacity(for: day, category: segment.row.category))
-                        .accessibilityLabel("\(label(day.date)) \(categoryName(segment.row.category))")
-                        .accessibilityValue(durationText(segment.row.seconds))
+                    segmentMark(segment, day: day)
+                }
+                if day.total > 0 || selection?.category != nil {
+                    durationMark(for: day)
                 }
             }
         }
         .chartXScale(domain: labels)
-        .chartYScale(domain: 0...max(1, (days.map(\.total).max() ?? 0) / 3600))
+        .chartYScale(domain: 0...max(1, (days.map(\.total).max() ?? 0) / 3600 * 1.18))
         .chartXAxis {
-            AxisMarks(values: ticks) {
+            AxisMarks(values: labels) {
                 AxisTick()
                 AxisValueLabel()
             }
@@ -1668,10 +2104,38 @@ private struct ReviewTrendChart: View {
                 }
             }
         }
-        .frame(height: 172)
+        .frame(height: 192)
     }
 
     private func label(_ date: Date) -> String { calendarDate(date, format: "M/d") }
+
+    private func segmentMark(_ segment: Segment, day: ReviewDay) -> some ChartContent {
+        let category = segment.row.category
+        return BarMark(x: .value("日期", label(day.date)),
+                       yStart: .value("小时", segment.lower),
+                       yEnd: .value("小时", segment.upper))
+            .foregroundStyle(Color(nsColor: colorForCategory(category)))
+            .opacity(opacity(for: day, category: category))
+            .accessibilityLabel(Text("\(label(day.date)) \(categoryName(category))"))
+            .accessibilityValue(Text(durationText(segment.row.seconds)))
+    }
+
+    private func durationMark(for day: ReviewDay) -> some ChartContent {
+        let seconds = labelDuration(for: day)
+        let name = selection.flatMap(\.category).map(categoryName) ?? "合计"
+        return PointMark(x: .value("日期", label(day.date)),
+                         y: .value("小时", day.total / 3600))
+            .symbolSize(0)
+            .accessibilityLabel(Text("\(label(day.date)) \(name)"))
+            .accessibilityValue(Text(durationText(seconds)))
+            .annotation(position: .top, spacing: 4) {
+                Text(compactDuration(seconds))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(labelColor)
+                    .fixedSize()
+                    .accessibilityHidden(true)
+            }
+    }
 
     private func segments(for day: ReviewDay) -> [Segment] {
         var hours = 0.0
@@ -1684,8 +2148,26 @@ private struct ReviewTrendChart: View {
 
     private func opacity(for day: ReviewDay, category: ActivityCategory) -> Double {
         guard let selection else { return 1 }
-        if selection.date == day.date && (selection.category == nil || selection.category == category) { return 1 }
-        return 0.45
+        if let selectedCategory = selection.category { return selectedCategory == category ? 1 : 0.24 }
+        return selection.date == day.date ? 1 : 0.45
+    }
+
+    private func labelDuration(for day: ReviewDay) -> TimeInterval {
+        guard let category = selection?.category else { return day.total }
+        return day.categories.first { $0.category == category }?.seconds ?? 0
+    }
+
+    private var labelColor: Color {
+        guard let category = selection?.category else { return .primary }
+        return Color(nsColor: colorForCategory(category))
+    }
+
+    private func compactDuration(_ duration: TimeInterval) -> String {
+        let seconds = Int(duration)
+        if seconds < 60 { return "\(seconds)秒" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes)分" }
+        return minutes.isMultiple(of: 60) ? "\(minutes / 60)时" : "\(minutes / 60)时\(minutes % 60)分"
     }
 }
 
@@ -1730,8 +2212,8 @@ private struct FocusTimerSettings: View {
             .frame(maxWidth: 340, alignment: .leading)
 
             Divider()
-            Text("计时结束提醒").font(.subheadline.weight(.medium))
-            Text("手动结束和番茄专注到点时提醒。")
+            Text("计时提醒").font(.subheadline.weight(.medium))
+            Text("手动结束计时、番茄专注到点和开始休息时提醒。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 14) {
                 Toggle("显示弹窗", isOn: $showsPopup)
@@ -1747,11 +2229,11 @@ private struct FocusTimerSettings: View {
                     ForEach(FocusCompletionSound.allCases) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
-                .accessibilityLabel("结束提醒音效")
+                .accessibilityLabel("计时提醒音效")
                 .frame(width: 110)
                 Button("试听", systemImage: "speaker.wave.2") { manager.previewFocusCompletionSound(sound) }
             }
-            Button("预览结束提醒") { manager.previewFocusCompletion() }
+            Button("预览计时提醒") { manager.previewFocusCompletion() }
                 .disabled(!showsPopup && !playsSound)
 
             Divider()
@@ -1770,9 +2252,21 @@ private struct FocusTimerSettings: View {
 
 private struct SettingsView: View {
     @ObservedObject var manager: TimeManager
+    @Binding var theme: InTimeTheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("外观").font(.headline)
+                Picker("主题", selection: $theme) {
+                    ForEach(InTimeTheme.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: 245, alignment: .leading)
+            }
+            .padding(16)
+            .cardBackground()
+
             VStack(alignment: .leading, spacing: 12) {
                 Text("苹果日历").font(.headline)
                 if manager.hasCalendarAccess {
@@ -1915,6 +2409,7 @@ private struct PastRecordForm: View {
 struct PlanningDatePicker: View {
     let label: String
     @Binding var selection: Date
+    var compact = false
     @State private var showingCalendar = false
     @State private var input = ""
     @State private var invalidDate = false
@@ -1956,7 +2451,7 @@ struct PlanningDatePicker: View {
                         .padding(12)
                 }
             }
-            .frame(width: 184, height: 27)
+            .frame(width: compact ? 144 : 184, height: 27)
             .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 6))
             .overlay {
                 RoundedRectangle(cornerRadius: 6)
@@ -1978,7 +2473,7 @@ struct PlanningDatePicker: View {
     }
 
     private func resetInput() {
-        input = calendarDate(selection, format: "yyyy 年 M 月 d 日")
+        input = calendarDate(selection, format: compact ? "yyyy-MM-dd" : "yyyy 年 M 月 d 日")
         invalidDate = false
     }
 
@@ -2003,6 +2498,20 @@ struct PlanningDatePicker: View {
     }
 }
 
+struct PlanNotesField: View {
+    @Binding var notes: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("备注（选填）").font(.subheadline)
+            NoteTextArea(initialText: notes ?? "", label: "计划备注", focusesOnAppear: false) { notes = $0 }
+                .frame(height: 78)
+                .clipShape(.rect(cornerRadius: 5))
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+        }
+    }
+}
+
 private struct PlanForm: View {
     @ObservedObject var manager: TimeManager
     @Environment(\.dismiss) private var dismiss
@@ -2010,17 +2519,23 @@ private struct PlanForm: View {
     @State private var copyingToReminders = false
     @State private var choosingReminder = false
     @State private var confirmingDeletion = false
+    @FocusState private var titleFocused: Bool
 
     private var savedPlan: WorkPlan? { manager.plans.first { $0.id == plan.id } }
 
     var body: some View {
         Form {
-            TextField("计划名称", text: $plan.title)
+            if savedPlan == nil { Text("新计划").font(.headline) }
+            TextField("计划名称", text: $plan.title).focused($titleFocused)
             Picker("分类", selection: $plan.category) {
-                ForEach(manager.categoriesForEditing(savedPlan?.category)) { Text(manager.categoryName($0)).tag($0) }
+                ForEach(manager.categoriesForEditing(plan.category)) { Text(manager.categoryName($0)).tag($0) }
             }
-            DatePicker("计划开始", selection: $plan.start)
-            DatePicker("计划结束", selection: $plan.end)
+            DatePicker("计划开始", selection: $plan.start, displayedComponents: [.date, .hourAndMinute])
+            DatePicker("计划结束", selection: $plan.end, displayedComponents: [.date, .hourAndMinute])
+            if plan.end <= plan.start {
+                Text("结束时间须晚于开始时间。").font(.caption).foregroundStyle(.secondary)
+            }
+            PlanNotesField(notes: $plan.notes)
             if (savedPlan ?? plan).reminderLink != nil {
                 HStack {
                     Label("已关联提醒事项", systemImage: "link").foregroundStyle(.secondary)
@@ -2049,6 +2564,9 @@ private struct PlanForm: View {
             }
         }
         .padding(20).frame(width: 490)
+        .environment(\.calendar, localCalendar)
+        .environment(\.timeZone, localCalendar.timeZone)
+        .onAppear { if savedPlan == nil { titleFocused = true } }
         .sheet(isPresented: $copyingToReminders) {
             if let savedPlan { ReminderForm(manager: manager, plan: savedPlan) }
         }
@@ -2305,7 +2823,24 @@ private func openSystemApp(_ name: String) {
 private extension View {
     func cardBackground() -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary, lineWidth: 1).allowsHitTesting(false) }
+            .modifier(InTimeCardSurface(radius: 10))
+    }
+}
+
+struct InTimeCardSurface: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.inTimeTheme) private var theme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius)
+        content
+            .background(theme.surfaceColor, in: shape)
+            .overlay {
+                if let border = theme.palette?.border {
+                    shape.strokeBorder(border).allowsHitTesting(false)
+                } else {
+                    shape.strokeBorder(.quaternary).allowsHitTesting(false)
+                }
+            }
     }
 }

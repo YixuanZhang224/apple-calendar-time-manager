@@ -103,8 +103,6 @@ final class TimeManager: ObservableObject {
     private let defaults = UserDefaults.standard
     private let logURL: URL
     #if os(macOS)
-    private let hadExistingLog: Bool
-    private var connectingCalendarServices = false
     private let completionReminder = FocusCompletionReminder()
     #endif
     private let notifications = UNUserNotificationCenter.current()
@@ -126,9 +124,17 @@ final class TimeManager: ObservableObject {
 
     var roundNumber: Int { (log.completedRounds ?? 0) % 4 + 1 }
     var plans: [WorkPlan] { (log.plans ?? []).sorted { $0.start < $1.start } }
+    var cyclePlanSchedule: [UUID: [WorkPlan]] {
+        plans.reduce(into: [:]) { result, block in
+            if let id = block.cycleItemID { result[id, default: []].append(block) }
+        }
+    }
+
     var allCategories: [ActivityCategory] {
         var seen = Set<ActivityCategory>()
-        let used = log.records.map(\.category) + (log.plans ?? []).map(\.category) + [active?.category, selectedCategory].compactMap { $0 }
+        let cycleCategories = log.cyclePlans?.values.flatMap { $0.map(\.category) } ?? []
+        let used = log.records.map(\.category) + (log.plans ?? []).map(\.category) + cycleCategories
+            + [active?.category, selectedCategory].compactMap { $0 }
         return (ActivityCategory.allCases + (log.customCategories ?? []) + used).filter { seen.insert($0).inserted }
     }
 
@@ -187,9 +193,6 @@ final class TimeManager: ObservableObject {
 
     init() {
         logURL = AppPaths.log(defaults: .standard)
-        #if os(macOS)
-        hadExistingLog = FileManager.default.fileExists(atPath: logURL.path)
-        #endif
         _reviewDirectory = Published(initialValue: AppPaths.reports(defaults: .standard))
         selectedCategory = ActivityCategory(rawValue: defaults.string(forKey: "category") ?? "") ?? .research
         _autoExport = Published(initialValue: defaults.object(forKey: "autoExport") as? Bool ?? true)
@@ -251,14 +254,16 @@ final class TimeManager: ObservableObject {
         }
     }
 
-    func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil, planID: UUID? = nil) {
+    func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil,
+               planID: UUID? = nil, cycleItemID: UUID? = nil) {
         guard active == nil, focusBreak == nil else { return }
         let now = Date.now
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         var next = log
         next.active = ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
                                      start: now, planID: planID, preset: preset == .custom ? .standard : preset,
-                                     customTiming: preset == .custom ? customFocusTiming : nil)
+                                     customTiming: preset == .custom ? customFocusTiming : nil,
+                                     cycleItemID: cycleItemID)
         if saveLog(next) {
             if isCategoryActive(category) { selectCategory(category) }
             status = "已开始计时"
@@ -361,7 +366,87 @@ final class TimeManager: ObservableObject {
 
     func startPlan(_ plan: WorkPlan) {
         guard let saved = plans.first(where: { $0.id == plan.id }) else { return }
-        start(saved.category, title: saved.title, preset: selectedPreset, planID: saved.id)
+        start(saved.category, title: saved.title, preset: selectedPreset, planID: saved.id, cycleItemID: saved.cycleItemID)
+    }
+
+    func startCyclePlanItem(_ item: CyclePlanItem) {
+        guard let saved = cycleItem(withID: item.id) else { return }
+        let now = Date.now
+        let block = plans.first { $0.cycleItemID == saved.id && $0.start <= now && now < $0.end }
+        start(saved.category, title: saved.title, preset: selectedPreset, planID: block?.id, cycleItemID: saved.id)
+    }
+
+    private func cycleItem(withID id: UUID) -> CyclePlanItem? {
+        log.cyclePlans?.values.lazy.flatMap { $0 }.first { $0.id == id }
+    }
+
+    func cyclePlanItems(for cycle: PlanCycle, date: Date) -> [CyclePlanItem] {
+        log.cyclePlans?[cycle.key(at: date)] ?? []
+    }
+
+    func saveCyclePlanItem(_ item: CyclePlanItem, for cycle: PlanCycle, date: Date) -> Bool {
+        var updated = item
+        updated.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !updated.title.isEmpty else {
+            problem = "请填写计划名称。"
+            return false
+        }
+        updated.notes = item.notes.flatMap(normalizedReflection)
+        var items = cyclePlanItems(for: cycle, date: date)
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index] = updated
+        } else {
+            items.append(updated)
+        }
+        return commitCyclePlan(items, for: cycle, date: date, status: "已保存\(cycle.title)")
+    }
+
+    func deleteCyclePlanItem(_ item: CyclePlanItem, from cycle: PlanCycle, date: Date) -> Bool {
+        let items = cyclePlanItems(for: cycle, date: date)
+        guard items.contains(where: { $0.id == item.id }) else { return true }
+        return commitCyclePlan(items.filter { $0.id != item.id }, for: cycle, date: date,
+                               status: "已删除计划条目", removingLinkTo: item.id)
+    }
+
+    private func commitCyclePlan(_ items: [CyclePlanItem], for cycle: PlanCycle, date: Date,
+                                 status message: String, removingLinkTo removedID: UUID? = nil) -> Bool {
+        let key = cycle.key(at: date)
+        var next = log
+        var allItems = next.cyclePlans ?? [:]
+        allItems[key] = items.isEmpty ? nil : items
+        next.cyclePlans = allItems.isEmpty ? nil : allItems
+        if let removedID {
+            let affected = next.records.filter { $0.cycleItemID == removedID }
+            if let blocks = next.plans {
+                next.plans = blocks.map { block in
+                    var block = block
+                    if block.cycleItemID == removedID { block.cycleItemID = nil }
+                    return block
+                }
+            }
+            if next.active?.cycleItemID == removedID { next.active?.cycleItemID = nil }
+            for index in next.records.indices where next.records[index].cycleItemID == removedID {
+                next.records[index].cycleItemID = nil
+            }
+            if !affected.isEmpty { queueReports(for: affected, in: &next) }
+        }
+        if let period = cycle.reviewPeriod {
+            let start = period.interval(at: date).start
+            let url = ReviewWriter.url(for: period, date: start, directory: reviewDirectory)
+            queueExistingReports([url: PendingReview(period: period, date: start)], in: &next)
+        }
+        guard saveLog(next) else { return false }
+        reportStamps.removeValue(forKey: key)
+        status = message
+        retryChangedReports()
+        exportScheduledReports()
+        return true
+    }
+
+    func draftTimeBlock(for itemID: UUID, in interval: DateInterval) -> WorkPlan? {
+        guard let item = cycleItem(withID: itemID) else { return nil }
+        return WorkPlan(title: item.title, category: item.category, start: interval.start, end: interval.end,
+                        notes: item.notes, cycleItemID: itemID)
     }
 
     func savePlan(_ plan: WorkPlan) -> Bool {
@@ -371,9 +456,14 @@ final class TimeManager: ObservableObject {
         }
         let existing = plans.first { $0.id == plan.id }
         var updated = plan
+        updated.notes = plan.notes.flatMap(normalizedReflection)
         if let existing {
             updated.reminderLink = existing.reminderLink
             updated.comparisonNote = existing.comparisonNote
+            updated.cycleItemID = existing.cycleItemID
+        } else if let id = updated.cycleItemID, cycleItem(withID: id) == nil {
+            problem = "原计划已无法关联，请重新选择计划时段。"
+            return false
         }
         return commitPlan(updated, replacing: existing, status: "已保存计划时段")
     }
@@ -476,11 +566,24 @@ final class TimeManager: ObservableObject {
         rest.clock = FocusClock(runningSince: .now)
         var next = log
         next.focusBreak = rest
-        if saveLog(next) {
-            timerNow = .now
-            tickTimer()
-            updateFocusReminders()
+        guard saveLog(next) else { return }
+        timerNow = .now
+        tickTimer()
+        updateFocusReminders()
+        announceBreakStart(rest)
+    }
+
+    private func announceBreakStart(_ rest: FocusBreak, recordedDuration: TimeInterval? = nil) {
+        let duration = "休息 \(rest.minutes) 分钟"
+        if let recordedDuration {
+            status = "已记录 \(durationText(recordedDuration)) · 开始\(duration)"
+        } else {
+            status = "开始\(duration)"
         }
+        #if os(macOS)
+        let detail = recordedDuration == nil ? duration : "本轮专注结束 · \(duration)"
+        showFocusCompletion(title: "休息开始", detail: detail)
+        #endif
     }
 
     func skipBreak(completed: Bool = false) {
@@ -555,23 +658,27 @@ final class TimeManager: ObservableObject {
         let spans = current.timer.recordedSpans(until: end)
         var next = log
         next.active = nil
+        var automaticBreak: FocusBreak?
         if let completed {
             let rounds = (next.completedRounds ?? 0) + 1
             next.completedRounds = rounds
             let minutes = current.customTiming == nil && rounds % 4 == 0 ? 15 : completed.breakMinutes
             let clock = breakMode == .automatic ? FocusClock(runningSince: .now) : nil
-            next.focusBreak = FocusBreak(minutes: minutes, clock: clock)
+            let rest = FocusBreak(minutes: minutes, clock: clock)
+            next.focusBreak = rest
+            if clock != nil { automaticBreak = rest }
         }
         guard let first = spans.first, let last = spans.last else {
             if saveLog(next) {
                 clearFocusReflectionDraft()
                 updateFocusReminders()
+                if let automaticBreak { announceBreakStart(automaticBreak) }
             }
             return
         }
         let activity = Activity(title: current.title, category: current.category, start: first.start, end: last.end,
                                 planID: current.planID, segments: spans.count > 1 ? spans : nil,
-                                reflection: normalizedReflection(focusReflectionText))
+                                reflection: normalizedReflection(focusReflectionText), cycleItemID: current.cycleItemID)
         next.records.append(activity)
         queueReports(for: [activity], in: &next)
         guard saveLog(next) else { return }
@@ -581,11 +688,15 @@ final class TimeManager: ObservableObject {
         if completed != nil { keepDeadlineNotificationUntil = .now.addingTimeInterval(2) }
         #endif
         updateFocusReminders()
-        status = "已记录 \(durationText(activity.elapsed))"
-        #if os(macOS)
-        let message = completed == nil ? "计时结束" : "本轮专注结束"
-        showFocusCompletion(title: message, detail: status)
-        #endif
+        if let automaticBreak {
+            announceBreakStart(automaticBreak, recordedDuration: activity.elapsed)
+        } else {
+            status = "已记录 \(durationText(activity.elapsed))"
+            #if os(macOS)
+            let message = completed == nil ? "计时结束" : "本轮专注结束"
+            showFocusCompletion(title: message, detail: status)
+            #endif
+        }
         mirrorPending()
         retryChangedReports()
         exportScheduledReports()
@@ -729,41 +840,6 @@ final class TimeManager: ObservableObject {
             return false
         }
     }
-
-    #if os(macOS)
-    func offerCalendarSetupOnce() -> Bool {
-        let key = "offeredCalendarSetup"
-        guard !defaults.bool(forKey: key) else { return false }
-        defaults.set(true, forKey: key)
-        return !hadExistingLog && (EKEventStore.authorizationStatus(for: .event) == .notDetermined
-                                    || EKEventStore.authorizationStatus(for: .reminder) == .notDetermined)
-    }
-
-    func connectCalendarServices() {
-        guard !connectingCalendarServices else { return }
-        connectingCalendarServices = true
-        Task {
-            defer { connectingCalendarServices = false }
-            var errors: [String] = []
-            if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
-                do { _ = try await store.requestFullAccessToEvents() }
-                catch { errors.append("日历：\(error.localizedDescription)") }
-            }
-            if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
-                do { _ = try await store.requestFullAccessToReminders() }
-                catch { errors.append("提醒事项：\(error.localizedDescription)") }
-            }
-            await reloadPermissions()
-            if !errors.isEmpty {
-                problem = errors.joined(separator: "\n")
-            } else if hasCalendarAccess && remindersAccess == .fullAccess {
-                status = "已连接苹果日历和提醒事项"
-            } else {
-                status = "可以在设置中查看日历和提醒事项的连接状态"
-            }
-        }
-    }
-    #endif
 
     func requestCalendar() {
         Task {
@@ -1130,11 +1206,37 @@ final class TimeManager: ObservableObject {
         }
     }
 
+    func periodSummary(for period: ReviewPeriod, date: Date) -> String? {
+        log.periodSummaries?[period.summaryKey(at: date)]
+    }
+
+    func savePeriodSummary(_ text: String, for period: ReviewPeriod, date: Date) -> Bool {
+        let key = period.summaryKey(at: date)
+        let note = normalizedReflection(text)
+        guard log.periodSummaries?[key] != note else { return true }
+
+        var next = log
+        var summaries = next.periodSummaries ?? [:]
+        summaries[key] = note
+        next.periodSummaries = summaries.isEmpty ? nil : summaries
+        let start = period.interval(at: date).start
+        let url = ReviewWriter.url(for: period, date: start, directory: reviewDirectory)
+        queueExistingReports([url: PendingReview(period: period, date: start)], in: &next)
+        guard saveLog(next) else { return false }
+        status = "已保存\(period.summaryTitle)"
+        reportStamps.removeValue(forKey: key)
+        retryChangedReports()
+        exportScheduledReports()
+        return true
+    }
+
     @discardableResult
     func export(_ period: ReviewPeriod, date: Date, open: Bool) -> URL? {
         do {
             let url = try ReviewWriter.write(period, date: date, records: log.records, plans: plans,
-                                             directory: reviewDirectory, categorySettings: categorySettings)
+                                             directory: reviewDirectory, categorySettings: categorySettings,
+                                             periodSummary: periodSummary(for: period, date: date),
+                                             cycleItems: cyclePlanItems(for: PlanCycle(period), date: date))
             status = "已生成 \(period.rawValue)复盘"
             #if os(macOS)
             if open { openReview(url) }
@@ -1151,7 +1253,9 @@ final class TimeManager: ObservableObject {
         do {
             let url = try ReviewWriter.writeSelection(period, date: date, records: log.records, plans: plans,
                                                       filter: filter, directory: reviewDirectory,
-                                                      categorySettings: categorySettings)
+                                                      categorySettings: categorySettings,
+                                                      periodSummary: periodSummary(for: period, date: date),
+                                                      cycleItems: cyclePlanItems(for: PlanCycle(period), date: date))
             status = "已导出当前视图"
             openReview(url)
         } catch {
@@ -1236,16 +1340,20 @@ final class TimeManager: ObservableObject {
         let spans = records.map { FocusSpan(start: $0.start, end: $0.end) }
             + relatedPlans.map { FocusSpan(start: $0.start, end: $0.end) }
         let reports = ReviewWriter.affectedReports(by: spans, directory: reviewDirectory)
-        let existing = reports.keys.filter { FileManager.default.fileExists(atPath: $0.path) }
-        if !existing.isEmpty {
-            let changes = existing.compactMap { url -> PendingReview? in
-                guard var item = reports[url] else { return nil }
-                item.directoryPath = reviewDirectory.path
-                return item
-            }
+        queueExistingReports(reports, in: &next)
+        reportStamps.removeAll()
+    }
+
+    private func queueExistingReports(_ reports: [URL: PendingReview], in next: inout ActivityLog) {
+        let changes = reports.compactMap { url, report -> PendingReview? in
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            var pending = report
+            pending.directoryPath = reviewDirectory.path
+            return pending
+        }
+        if !changes.isEmpty {
             next.dirtyReports = Array(Set((next.dirtyReports ?? []) + changes))
         }
-        reportStamps.removeAll()
     }
 
     private func retryChangedReports() {
@@ -1257,7 +1365,9 @@ final class TimeManager: ObservableObject {
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             do {
                 _ = try ReviewWriter.write(item.period, date: item.date, records: log.records, plans: plans,
-                                           directory: directory, categorySettings: categorySettings)
+                                           directory: directory, categorySettings: categorySettings,
+                                           periodSummary: periodSummary(for: item.period, date: item.date),
+                                           cycleItems: cyclePlanItems(for: PlanCycle(item.period), date: item.date))
             } catch {
                 var retry = item
                 retry.directoryPath = directory.path
@@ -1273,7 +1383,9 @@ final class TimeManager: ObservableObject {
     }
 
     private func exportScheduledReports() {
-        guard autoExport, canWriteLog, !log.records.isEmpty || !plans.isEmpty else { return }
+        guard autoExport, canWriteLog,
+              !log.records.isEmpty || !plans.isEmpty || log.periodSummaries?.isEmpty == false
+                  || log.cyclePlans?.isEmpty == false else { return }
         let now = Date.now
         let clock = localCalendar.dateComponents([.hour, .minute], from: reviewTime)
         let cutoff = localCalendar.date(bySettingHour: clock.hour ?? 21, minute: clock.minute ?? 30,
@@ -1286,13 +1398,16 @@ final class TimeManager: ObservableObject {
         ]
         for (period, date) in candidates {
             let summary = ReviewSummary(period: period, date: date, records: log.records)
-            let key = "\(period.rawValue)\(period.label(at: date))"
+            let key = period.summaryKey(at: date)
+            let note = log.periodSummaries?[key]
+            let cycleItems = cyclePlanItems(for: PlanCycle(period), date: date)
             let planCount = plans.filter { $0.start < summary.interval.end && $0.end > summary.interval.start }.count
-            let count = summary.records.count + planCount
+            let count = summary.records.count + planCount + cycleItems.count + (note == nil ? 0 : 1)
             guard count > 0, reportStamps[key] != count else { continue }
             do {
                 _ = try ReviewWriter.write(period, date: date, records: log.records, plans: plans,
-                                             directory: reviewDirectory, categorySettings: categorySettings)
+                                             directory: reviewDirectory, categorySettings: categorySettings,
+                                             periodSummary: note, cycleItems: cycleItems)
                 reportStamps[key] = count
             } catch {
                 reportStamps[key] = count
@@ -1313,7 +1428,7 @@ final class TimeManager: ObservableObject {
 
     #if os(macOS)
     func previewFocusCompletion() {
-        showFocusCompletion(title: "提醒预览", detail: "计时结束时会显示提醒")
+        showFocusCompletion(title: "提醒预览", detail: "计时结束或休息开始时会显示提醒")
     }
 
     func previewFocusCompletionSound(_ sound: FocusCompletionSound) {
@@ -1381,7 +1496,7 @@ final class TimeManager: ObservableObject {
             let allowed = try await notifications.requestAuthorization(options: [.alert, .sound])
             await refreshNotificationSettings()
             if !allowed {
-                problem = "请在系统设置的「通知」中允许苹果日历时间管理发送通知。"
+                problem = "请在系统设置的「通知」中允许 InTime 发送通知。"
             }
             return allowed
         } catch {

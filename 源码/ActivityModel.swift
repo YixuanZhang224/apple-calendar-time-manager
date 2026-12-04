@@ -181,6 +181,7 @@ struct ActiveActivity: Codable {
     var clock: FocusClock?
     var reflection: String?
     var customTiming: FocusTiming?
+    var cycleItemID: UUID?
     var timer: FocusClock { clock ?? FocusClock(runningSince: start) }
     var focusTiming: FocusTiming? { customTiming ?? preset?.timing }
 }
@@ -198,6 +199,7 @@ struct Activity: Identifiable, Codable {
     var previousRanges: [FocusSpan]?
     var calendarSourceID: String?
     var reflection: String?
+    var cycleItemID: UUID?
 
     var spans: [FocusSpan] { segments ?? [FocusSpan(start: start, end: end)] }
     var elapsed: TimeInterval { spans.reduce(0) { $0 + $1.seconds } }
@@ -290,6 +292,43 @@ struct WorkPlan: Identifiable, Codable {
     var end: Date
     var reminderLink: PlanReminderLink?
     var comparisonNote: String?
+    var notes: String?
+    var cycleItemID: UUID?
+}
+
+struct CyclePlanItem: Identifiable, Codable {
+    var id = UUID()
+    var title: String
+    var category: ActivityCategory
+    var notes: String?
+}
+
+enum PlanCycle: String, CaseIterable, Identifiable {
+    case day = "日"
+    case week = "周"
+    case month = "月"
+    case year = "年"
+
+    var id: Self { self }
+    var title: String { "\(rawValue)计划" }
+    var reviewPeriod: ReviewPeriod? { ReviewPeriod(rawValue: rawValue) }
+    var component: Calendar.Component { reviewPeriod?.component ?? .year }
+
+    init(_ period: ReviewPeriod) {
+        switch period {
+        case .day: self = .day
+        case .week: self = .week
+        case .month: self = .month
+        }
+    }
+
+    func key(at date: Date) -> String {
+        reviewPeriod?.summaryKey(at: date) ?? "年|\(calendarDate(date, format: "yyyy"))"
+    }
+
+    func label(at date: Date) -> String {
+        reviewPeriod?.label(at: date) ?? calendarDate(date, format: "yyyy 年")
+    }
 }
 
 enum ReminderScope: String, CaseIterable, Identifiable {
@@ -375,7 +414,9 @@ struct ActivityLog: Codable {
     var completedRounds: Int?
     var focusBreak: FocusBreak?
     var plans: [WorkPlan]?
+    var cyclePlans: [String: [CyclePlanItem]]?
     var dirtyReports: [PendingReview]?
+    var periodSummaries: [String: String]?
     var syncReflectionsToCalendar: Bool?
 
     mutating func mergeCalendarRecords(_ incoming: [Activity]) -> Bool {
@@ -389,6 +430,7 @@ struct ActivityLog: Codable {
                 var updated = item
                 updated.reflection = records[index].reflection
                 updated.planID = records[index].planID
+                updated.cycleItemID = records[index].cycleItemID
                 records[index] = updated
             } else {
                 indices[item.id] = records.count
@@ -417,6 +459,12 @@ enum ReviewPeriod: String, CaseIterable, Codable, Identifiable {
 
     func interval(at date: Date) -> DateInterval {
         localCalendar.dateInterval(of: component, for: date) ?? DateInterval(start: date, duration: 0)
+    }
+
+    var summaryTitle: String { "每\(rawValue)总结" }
+
+    func summaryKey(at date: Date) -> String {
+        "\(rawValue)|\(calendarDate(interval(at: date).start))"
     }
 
     func label(at date: Date) -> String {
@@ -471,6 +519,13 @@ struct ReviewFilter {
         guard categories?.contains(record.category) ?? true else { return false }
         return !notesOnly || !(record.reflection ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+}
+
+struct ReviewGroupDuration: Identifiable {
+    let group: ReviewCategoryGroup
+    let seconds: TimeInterval
+
+    var id: ReviewCategoryGroup { group }
 }
 
 struct ReviewDay: Identifiable {
@@ -576,6 +631,17 @@ struct ReviewSummary {
 
     var total: TimeInterval { categories.reduce(0) { $0 + $1.seconds } }
 
+    func groupDurations(groupFor: (ActivityCategory) -> ReviewCategoryGroup) -> [ReviewGroupDuration] {
+        let totals = categories.reduce(into: [ReviewCategoryGroup: TimeInterval]()) { values, category in
+            values[groupFor(category.category), default: 0] += category.seconds
+        }
+        return ReviewCategoryGroup.allCases.compactMap { group in
+            let seconds = totals[group, default: 0]
+            if group == .ungrouped, seconds == 0 { return nil }
+            return ReviewGroupDuration(group: group, seconds: seconds)
+        }
+    }
+
     var days: [ReviewDay] {
         var result: [ReviewDay] = []
         var day = interval.start
@@ -591,6 +657,16 @@ struct ReviewSummary {
 
     func duration(for record: Activity) -> TimeInterval {
         (spansByRecord[record.id] ?? []).reduce(0) { $0 + $1.seconds }
+    }
+
+    func cycleDurations(with plans: [WorkPlan]) -> [UUID: TimeInterval] {
+        let links = plans.compactMap { block in block.cycleItemID.map { (block.id, $0) } }
+        let idsByBlock = Dictionary(links, uniquingKeysWith: { first, _ in first })
+        return records.reduce(into: [:]) { totals, record in
+            if let id = record.planID.flatMap({ idsByBlock[$0] }) ?? record.cycleItemID {
+                totals[id, default: 0] += duration(for: record)
+            }
+        }
     }
 
     func comparisons(with plans: [WorkPlan]) -> [ReviewPlanComparison] {
@@ -650,7 +726,7 @@ struct ReviewSummary {
     func unplannedRecords(in plans: [WorkPlan]) -> [Activity] {
         let planIDs = Set(plans.map(\.id))
         return records.filter { record in
-            !(record.planID.map(planIDs.contains) ?? false)
+            record.cycleItemID == nil && !(record.planID.map(planIDs.contains) ?? false)
         }
     }
 
@@ -721,12 +797,14 @@ enum ReviewWriter {
     }
 
     static func write(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan] = [], directory: URL,
-                      categorySettings: CategorySettings = .init()) throws -> URL {
+                      categorySettings: CategorySettings = .init(), periodSummary: String? = nil,
+                      cycleItems: [CyclePlanItem] = []) throws -> URL {
         let summary = ReviewSummary(period: period, date: date, records: records)
         let label = period.label(at: date)
         let title = "\(label) \(period.rawValue)复盘"
         let url = url(for: period, date: date, directory: directory)
-        let content = render(summary, period: period, plans: plans, categorySettings: categorySettings)
+        let content = render(summary, period: period, plans: plans,
+                             categorySettings: categorySettings, periodSummary: periodSummary, cycleItems: cycleItems)
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: url.path) {
@@ -756,7 +834,8 @@ enum ReviewWriter {
     }
 
     static func writeSelection(_ period: ReviewPeriod, date: Date, records: [Activity], plans: [WorkPlan],
-                               filter: ReviewFilter, directory: URL, categorySettings: CategorySettings = .init()) throws -> URL {
+                               filter: ReviewFilter, directory: URL, categorySettings: CategorySettings = .init(),
+                               periodSummary: String? = nil, cycleItems: [CyclePlanItem] = []) throws -> URL {
         let summary = ReviewSummary(period: period, date: date, records: records, filter: filter)
         let title = "\(period.label(at: date)) \(period.rawValue)专题复盘"
         let suffix = UUID().uuidString.prefix(8)
@@ -767,7 +846,8 @@ enum ReviewWriter {
         } ?? "全部类别"
         let mode = filter.notesOnly ? " · 仅有心得" : ""
         let content = render(summary, period: period, plans: plans, notesOnly: filter.notesOnly,
-                             categorySettings: categorySettings)
+                             categorySettings: categorySettings, periodSummary: periodSummary,
+                             cycleItems: cycleItems.filter { filter.categories?.contains($0.category) ?? true })
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try "# \(title)\n\n范围：\(period.label(at: date)) · \(categories)\(mode)\n\n\(content)\n"
             .write(to: url, atomically: true, encoding: .utf8)
@@ -789,7 +869,8 @@ enum ReviewWriter {
     }
 
     private static func render(_ summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan],
-                               notesOnly: Bool = false, categorySettings: CategorySettings) -> String {
+                               notesOnly: Bool = false, categorySettings: CategorySettings, periodSummary: String?,
+                               cycleItems: [CyclePlanItem]) -> String {
         var lines = [
             startMarker, "## 实际时间记录", "",
             "共 \(summary.records.count) 段，累计 \(durationText(summary.total))。统计来自主动计时及补记。",
@@ -810,6 +891,22 @@ enum ReviewWriter {
                 lines.append("| \(calendarDate(day.date)) | \(durationText(day.total)) | \(categories) |")
             }
         }
+        if !cycleItems.isEmpty {
+            let execution = summary.cycleDurations(with: plans)
+            lines += ["", "### \(PlanCycle(period).title)", ""]
+            for item in cycleItems {
+                let category = plain(categorySettings.name(for: item.category))
+                let actual = execution[item.id, default: 0]
+                let spent = actual > 0 ? " · 本期实际 \(durationText(actual))" : ""
+                lines.append("- \(plain(item.title)) · \(category)\(spent)")
+                if let notes = item.notes {
+                    lines += [""] + reflectionQuote(notes).map { "  " + $0 } + [""]
+                }
+            }
+        }
+        if let periodSummary {
+            lines += ["", "### \(period.summaryTitle)", ""] + reflectionQuote(periodSummary)
+        }
         let comparisons = summary.comparisons(with: plans)
         let format = period == .day ? "HH:mm" : "M-d HH:mm"
         if !comparisons.isEmpty {
@@ -821,6 +918,9 @@ enum ReviewWriter {
                 let end = calendarDate(item.window.end, format: endFormat)
                 let difference = notesOnly ? "" : " · \(item.difference)"
                 lines.append("- \(start) 至 \(end)　\(plain(categorySettings.name(for: item.plan.category)))　\(plain(item.plan.title)) · 计划 \(durationText(item.window.duration)) · \(actualLabel) \(durationText(item.actual))\(difference)")
+                if let notes = item.plan.notes {
+                    lines += ["", "  > **计划备注**", "  >"] + reflectionQuote(notes).map { "  " + $0 } + [""]
+                }
                 for entry in item.linked {
                     let time = entry.timeLabel(for: item.plan, includeDate: period != .day)
                     lines.append("  - \(entry.timing.rawValue)　\(time)　\(plain(entry.record.title))　\(durationText(entry.span.seconds))")

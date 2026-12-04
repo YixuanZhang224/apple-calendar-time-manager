@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project="$(cd "$(dirname "$0")" && pwd)"
-bundle="${1:-$project/build/苹果日历时间管理.app}"
+bundle="${1:-$project/build/InTime.app}"
 if [[ -e "$bundle" ]]; then
     print -u2 "输出位置已有文件。请选择新的输出路径。"
     exit 1
@@ -19,10 +19,11 @@ mkdir -p "$(dirname "$bundle")"
 staging="$(mktemp -d "$(dirname "$bundle")/.calendar-time-build.XXXXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 
-candidate="$staging/苹果日历时间管理.app"
-mkdir -p "$candidate/Contents/MacOS"
+candidate="$staging/InTime.app"
+mkdir -p "$candidate/Contents/MacOS" "$candidate/Contents/Resources"
 info="$candidate/Contents/Info.plist"
 cp "$project/源码/Info.plist" "$info"
+cp "$project/源码/InTime.icns" "$candidate/Contents/Resources/InTime.icns"
 if [[ -n "${CALENDAR_TIME_BUNDLE_ID:-}" ]]; then
     plutil -replace CFBundleIdentifier -string "$CALENDAR_TIME_BUNDLE_ID" "$info"
 fi

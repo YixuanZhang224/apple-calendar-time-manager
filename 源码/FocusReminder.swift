@@ -212,7 +212,10 @@ final class FocusCompletionReminder {
         banner.isOpaque = false
         banner.backgroundColor = .clear
         banner.hasShadow = true
-        banner.contentView = NSHostingView(rootView: FocusCompletionBanner(title: title, detail: detail) { [weak self] in
+        let theme = UserDefaults.standard.string(forKey: InTimeTheme.storageKey)
+            .flatMap(InTimeTheme.init(rawValue:)) ?? .original
+        banner.appearance = NSAppearance(named: theme == .original ? .aqua : .darkAqua)
+        banner.contentView = NSHostingView(rootView: FocusCompletionBanner(title: title, detail: detail, theme: theme) { [weak self] in
             self?.dismiss()
         })
         panel = banner
@@ -238,29 +241,44 @@ final class FocusCompletionReminder {
 private struct FocusCompletionBanner: View {
     let title: String
     let detail: String
+    let theme: InTimeTheme
     let dismiss: () -> Void
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14)
         HStack(spacing: 12) {
             Image(systemName: "timer")
                 .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.tint)
+                .foregroundStyle(theme.palette?.alert ?? Color.accentColor)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline)
-                Text(detail).font(.subheadline).foregroundStyle(.secondary)
+                Text(title).font(.headline).foregroundStyle(theme.palette?.text ?? .primary)
+                Text(detail).font(.subheadline).foregroundStyle(theme.palette?.muted ?? .secondary)
             }
             Spacer(minLength: 4)
             Button(action: dismiss) {
                 Image(systemName: "xmark").padding(5)
             }
             .buttonStyle(.borderless)
+            .foregroundStyle(theme.palette?.muted ?? .secondary)
             .accessibilityLabel("关闭计时结束提醒")
         }
         .padding(.horizontal, 15)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary).allowsHitTesting(false) }
+        .background {
+            if let palette = theme.palette {
+                shape.fill(palette.surface)
+            } else {
+                shape.fill(.regularMaterial)
+            }
+        }
+        .overlay {
+            if let border = theme.palette?.border {
+                shape.strokeBorder(border).allowsHitTesting(false)
+            } else {
+                shape.strokeBorder(.quaternary).allowsHitTesting(false)
+            }
+        }
     }
 }
 #endif
