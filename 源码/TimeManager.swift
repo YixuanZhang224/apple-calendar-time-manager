@@ -920,7 +920,7 @@ final class TimeManager: ObservableObject {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let activity = Activity(title: text.isEmpty ? categoryName(category) : text, category: category, start: start, end: end,
                                 reflection: normalizedReflection(reflection))
-        guard validate(activity) else { return false }
+        guard validateRecordTime(activity) else { return false }
         var next = log
         next.records.append(activity)
         queueReports(for: [activity], in: &next)
@@ -955,7 +955,7 @@ final class TimeManager: ObservableObject {
                 edited.end = spans.last?.end ?? end
                 edited.segments = spans.count == 1 ? nil : spans
             }
-            guard validate(edited) else { return false }
+            guard validateRecordTime(edited) else { return false }
         }
         let calendarChanged = timeChanged || edited.category != previous.category || edited.title != previous.title
         if calendarChanged {
@@ -1045,18 +1045,9 @@ final class TimeManager: ObservableObject {
         return value.isEmpty ? nil : value
     }
 
-    private func validate(_ activity: Activity) -> Bool {
+    private func validateRecordTime(_ activity: Activity) -> Bool {
         guard activity.end > activity.start, activity.end <= .now, activity.elapsed > 0 else {
             problem = "请选择有效的起止时间。结束时间不能晚于现在。"
-            return false
-        }
-        let others = log.records.filter { $0.id != activity.id }.flatMap(\.spans)
-        let running = active?.timer.recordedSpans(until: .now) ?? []
-        if let overlap = (others + running).first(where: { activity.overlaps([$0]) }) {
-            let start = calendarDate(overlap.start, format: "M 月 d 日 HH:mm:ss")
-            let sameDay = localCalendar.isDate(overlap.start, inSameDayAs: overlap.end)
-            let end = calendarDate(overlap.end, format: sameDay ? "HH:mm:ss" : "M 月 d 日 HH:mm:ss")
-            problem = "和已有计时（\(start)–\(end)）重叠。请调整起止时间。"
             return false
         }
         return true

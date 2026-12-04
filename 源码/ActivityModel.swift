@@ -218,10 +218,6 @@ struct Activity: Identifiable, Codable {
         return adjusted
     }
 
-    func overlaps(_ others: [FocusSpan]) -> Bool {
-        spans.contains { span in others.contains { $0.start < span.end && $0.end > span.start } }
-    }
-
     var calendarMarker: String { "计时记录 ID \(id.uuidString)" }
 
     func calendarNotes(for segmentIndex: Int, includeReflection: Bool) -> String {
