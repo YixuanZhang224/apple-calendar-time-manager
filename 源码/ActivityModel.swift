@@ -204,6 +204,12 @@ struct Activity: Identifiable, Codable {
     var spans: [FocusSpan] { segments ?? [FocusSpan(start: start, end: end)] }
     var elapsed: TimeInterval { spans.reduce(0) { $0 + $1.seconds } }
 
+    mutating func reassignCategory(_ newCategory: ActivityCategory) {
+        category = newCategory
+        mirrored = false
+        revision = max(.now, (revision ?? .distantPast).addingTimeInterval(0.001))
+    }
+
     func editedSpans(from newStart: Date, to newEnd: Date) -> [FocusSpan] {
         guard segments != nil else { return [FocusSpan(start: newStart, end: newEnd)] }
         let duration = end.timeIntervalSince(start)
@@ -392,6 +398,7 @@ struct CategorySettings: Codable {
     var names: [String: String] = [:]
     var inactive: Set<ActivityCategory> = []
     var reviewGroups: [String: ReviewCategoryGroup]?
+    var deletedReplacements: [String: ActivityCategory]?
 
     func name(for category: ActivityCategory) -> String {
         names[category.rawValue] ?? category.name
@@ -446,17 +453,22 @@ struct ActivityLog: Codable {
                 }
                 continue
             }
+            var updated = item
             if let index = indices[item.id] {
                 guard records[index].mirrored,
                       (item.revision ?? .distantPast) > (records[index].revision ?? .distantPast) else { continue }
-                var updated = item
                 updated.reflection = records[index].reflection
                 updated.planID = records[index].planID
                 updated.cycleItemID = records[index].cycleItemID
+            }
+            if let replacement = categorySettings?.deletedReplacements?[item.category.rawValue] {
+                updated.reassignCategory(replacement)
+            }
+            if let index = indices[item.id] {
                 records[index] = updated
             } else {
                 indices[item.id] = records.count
-                records.append(item)
+                records.append(updated)
             }
             changed = true
         }

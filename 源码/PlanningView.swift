@@ -108,6 +108,7 @@ struct PlanningView: View {
     @AppStorage("planningMonthPresentation") private var monthPresentation = PlanningPresentation.list
     @AppStorage("planningContent") private var content = PlanningContent.combined
     @AppStorage("planningDisplayedHours") private var storedHours = "0-24"
+    @AppStorage("planningQueueWidth") private var storedQueueWidth = 220.0
     @State private var showingHours = false
     @State private var firstHour = 0
     @State private var lastHour = 24
@@ -120,6 +121,11 @@ struct PlanningView: View {
     @AppStorage("visibleReminderLabel") private var reminderLabels = ""
     @State private var frames: [PlanningFrame: CGRect] = [:]
     @GestureState private var dropPoint: CGPoint?
+    @GestureState private var queueDragOffset: CGFloat = 0
+
+    private let queueMinimumWidth: CGFloat = 200
+    private let planningMinimumWidth: CGFloat = 430
+    private let queueDividerWidth: CGFloat = 12
 
     private struct CycleEdit: Identifiable {
         let cycle: PlanCycle
@@ -196,26 +202,22 @@ struct PlanningView: View {
         let due = remindersByDay
         return VStack(alignment: .leading, spacing: 9) {
             toolbar
-            HStack(alignment: .top, spacing: 12) {
-                Group {
-                    if !usesGrid {
-                        agenda(entries, remindersByDay: due)
-                    } else if period == .month {
-                        monthGrid(entries, remindersByDay: due)
-                    } else {
-                        PlanningGrid(days: days, entries: entries, hours: displayedHours,
-                                     canStart: canStart, canAddPlan: showsPlanning, split: content == .combined,
-                                     remindersByDay: due, completeReminder: { manager.complete($0.item) },
-                                     reminderPreview: dropPoint.flatMap(dropSlot),
-                                     create: addDraft, save: { _ = manager.savePlan($0) },
-                                     edit: edit, editRecord: editRecord, start: start, delete: delete,
-                                     showDay: showDay)
+            GeometryReader { geometry in
+                let maximum = max(queueMinimumWidth, geometry.size.width - planningMinimumWidth - queueDividerWidth)
+                let limits = queueMinimumWidth...maximum
+                let width = min(max(CGFloat(storedQueueWidth), limits.lowerBound), limits.upperBound)
+                let displayedWidth = min(max(width - queueDragOffset, limits.lowerBound), limits.upperBound)
+
+                HStack(alignment: .top, spacing: 0) {
+                    schedule(entries, remindersByDay: due)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .modifier(InTimeCardSurface(radius: 10))
+
+                    if showingQueue {
+                        queueDivider(width: width, limits: limits)
+                        queue.frame(width: displayedWidth)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .modifier(InTimeCardSurface(radius: 10))
-
-                if showingQueue { queue }
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 9)
@@ -239,6 +241,60 @@ struct PlanningView: View {
         } message: { request in
             Text("从\(request.cycle.title)移除「\(request.item.title)」。")
         }
+    }
+
+    @ViewBuilder
+    private func schedule(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderOccurrence]]) -> some View {
+        if !usesGrid {
+            agenda(entries, remindersByDay: remindersByDay)
+        } else if period == .month {
+            monthGrid(entries, remindersByDay: remindersByDay)
+        } else {
+            PlanningGrid(days: days, entries: entries, hours: displayedHours,
+                         canStart: canStart, canAddPlan: showsPlanning, split: content == .combined,
+                         remindersByDay: remindersByDay, completeReminder: { manager.complete($0.item) },
+                         reminderPreview: dropPoint.flatMap(dropSlot),
+                         create: addDraft, save: { _ = manager.savePlan($0) },
+                         edit: edit, editRecord: editRecord, start: start, delete: delete,
+                         showDay: showDay)
+        }
+    }
+
+    private func queueDivider(width: CGFloat, limits: ClosedRange<CGFloat>) -> some View {
+        let divider = Rectangle()
+            .fill(.separator)
+            .frame(width: 1)
+            .frame(width: queueDividerWidth)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(planningSpace))
+                .updating($queueDragOffset) { value, offset, _ in
+                    offset = value.translation.width
+                }
+                .onEnded { value in
+                    saveQueueWidth(width - value.translation.width, within: limits)
+                })
+            .help("拖动调整待安排宽度")
+            .accessibilityLabel("待安排宽度")
+            .accessibilityValue("\(Int(width)) 点")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: saveQueueWidth(width + 20, within: limits)
+                case .decrement: saveQueueWidth(width - 20, within: limits)
+                @unknown default: break
+                }
+            }
+        return Group {
+            if #available(macOS 15.0, *) {
+                divider.pointerStyle(.columnResize)
+            } else {
+                divider
+            }
+        }
+    }
+
+    private func saveQueueWidth(_ width: CGFloat, within limits: ClosedRange<CGFloat>) {
+        storedQueueWidth = Double(min(max(width, limits.lowerBound), limits.upperBound))
     }
 
     private var toolbar: some View {
@@ -382,7 +438,7 @@ struct PlanningView: View {
             }
         }
         .padding(10)
-        .frame(width: 220).frame(maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .modifier(InTimeCardSurface(radius: 9))
     }
 

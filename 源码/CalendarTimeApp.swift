@@ -755,11 +755,12 @@ private struct CategoryManagerView: View {
     @State private var editing: ActivityCategory?
     @State private var editedName = ""
     @State private var error: String?
+    @State private var deleting: ActivityCategory?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("管理分类").font(.title3.weight(.semibold))
-            Text("复盘分组决定「工作」和「休息」快捷筛选包含哪些分类。停用的分类仍可在复盘中查看。")
+            Text("停用暂时收起分类。删除在用的分类时，可以把内容转到另一个分类。")
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 0) {
@@ -788,6 +789,9 @@ private struct CategoryManagerView: View {
         }
         .padding(20)
         .frame(width: 510)
+        .sheet(item: $deleting) { category in
+            CategoryDeletionView(manager: manager, category: category)
+        }
     }
 
     private func categoryRow(_ category: ActivityCategory) -> some View {
@@ -835,6 +839,15 @@ private struct CategoryManagerView: View {
                     if !manager.setCategoryActive(category, active: !active) { showError() }
                 }
                 .accessibilityLabel("\(active ? "停用" : "恢复") \(name)")
+                ScheduleDeleteButton(label: "删除分类 \(name)") {
+                    let choices = manager.categoryDeletionChoices(for: category)
+                    if choices.isEmpty {
+                        error = "请先添加或恢复另一个分类，至少保留一个启用的分类。"
+                    } else {
+                        error = nil
+                        deleting = category
+                    }
+                }
             }
         }
         .padding(.vertical, 7)
@@ -865,6 +878,57 @@ private struct CategoryManagerView: View {
     private func showError() {
         error = manager.problem
         manager.problem = nil
+    }
+}
+
+private struct CategoryDeletionView: View {
+    @ObservedObject var manager: TimeManager
+    @Environment(\.dismiss) private var dismiss
+    let category: ActivityCategory
+    @State private var replacement: ActivityCategory?
+    @State private var error: String?
+
+    init(manager: TimeManager, category: ActivityCategory) {
+        self.manager = manager
+        self.category = category
+        let choices = manager.categoryDeletionChoices(for: category)
+        let group = manager.reviewGroup(for: category)
+        _replacement = State(initialValue: choices.first { manager.reviewGroup(for: $0) == group } ?? choices.first)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("删除「\(manager.categoryName(category))」？").font(.headline)
+            if manager.categoryIsInUse(category) {
+                Text("现有记录、计划和进行中的计时会转到所选分类。")
+                    .foregroundStyle(.secondary)
+                Picker("转到分类", selection: $replacement) {
+                    ForEach(manager.categoryDeletionChoices(for: category)) { choice in
+                        Text(manager.categoryName(choice)).tag(Optional(choice))
+                    }
+                }
+            } else {
+                Text("这个分类会从管理列表和分类选项中移除。")
+                    .foregroundStyle(.secondary)
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("删除", role: .destructive) {
+                    guard let replacement else { return }
+                    if manager.deleteCategory(category, movingTo: replacement) {
+                        dismiss()
+                    } else {
+                        error = manager.problem ?? "无法删除该分类。"
+                        manager.problem = nil
+                    }
+                }
+                .disabled(replacement == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 370)
     }
 }
 
@@ -1393,7 +1457,7 @@ private struct ReviewView: View {
     private var customCategories: Set<ActivityCategory>? {
         guard !categorySelection.isEmpty,
               let selection = try? JSONDecoder().decode([ActivityCategory].self, from: categorySelection) else { return nil }
-        return Set(selection)
+        return Set(selection.map { manager.currentCategory($0) })
     }
 
     private var categoryScope: CategoryScope {

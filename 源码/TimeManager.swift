@@ -306,10 +306,13 @@ final class TimeManager: ObservableObject {
 
     var allCategories: [ActivityCategory] {
         var seen = Set<ActivityCategory>()
+        let deleted = categorySettings.deletedReplacements ?? [:]
         let cycleCategories = log.cyclePlans?.values.flatMap { $0.map(\.category) } ?? []
         let used = log.records.map(\.category) + (log.plans ?? []).map(\.category) + cycleCategories
             + [active?.category, selectedCategory].compactMap { $0 }
-        return (ActivityCategory.allCases + (log.customCategories ?? []) + used).filter { seen.insert($0).inserted }
+        return (ActivityCategory.allCases + (log.customCategories ?? []) + used).filter {
+            deleted[$0.rawValue] == nil && seen.insert($0).inserted
+        }
     }
 
     var categories: [ActivityCategory] {
@@ -332,11 +335,15 @@ final class TimeManager: ObservableObject {
     }
 
     func isCategoryActive(_ category: ActivityCategory) -> Bool {
-        !categorySettings.inactive.contains(category)
+        categorySettings.deletedReplacements?[category.rawValue] == nil && !categorySettings.inactive.contains(category)
+    }
+
+    func currentCategory(_ category: ActivityCategory) -> ActivityCategory {
+        categorySettings.deletedReplacements?[category.rawValue] ?? category
     }
 
     func categoriesForEditing(_ category: ActivityCategory?) -> [ActivityCategory] {
-        guard let category, !isCategoryActive(category) else { return categories }
+        guard let category, currentCategory(category) == category, !isCategoryActive(category) else { return categories }
         return categories + [category]
     }
 
@@ -435,6 +442,7 @@ final class TimeManager: ObservableObject {
     func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil,
                planID: UUID? = nil, cycleItemID: UUID? = nil) {
         guard active == nil, focusBreak == nil else { return }
+        let category = currentCategory(category)
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         beginTimer(ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
                                   start: .now, planID: planID, preset: preset == .custom ? .standard : preset,
@@ -456,17 +464,24 @@ final class TimeManager: ObservableObject {
     }
 
     func addCategory(_ input: String) -> ActivityCategory? {
-        guard let category = ActivityCategory(customName: input) else {
+        guard let proposed = ActivityCategory(customName: input) else {
             problem = "请输入 1 到 24 个字的分类名称。"
             return nil
         }
-        guard canUseCategoryName(category.name) else { return nil }
-        guard !allCategories.contains(where: { $0.calendarName == category.calendarName }) else {
+        guard canUseCategoryName(proposed.name) else { return nil }
+        guard !allCategories.contains(where: { $0.calendarName == proposed.calendarName }) else {
             problem = "此名称曾用于另一个分类，请选择不同的名称。"
             return nil
         }
+        let category = ActivityCategory.fromCalendarName(proposed.calendarName) ?? proposed
         var next = log
-        next.customCategories = (next.customCategories ?? []) + [category]
+        if var settings = next.categorySettings, settings.deletedReplacements?[category.rawValue] != nil {
+            settings.deletedReplacements?.removeValue(forKey: category.rawValue)
+            next.categorySettings = settings
+        }
+        if !ActivityCategory.allCases.contains(category) {
+            next.customCategories = (next.customCategories ?? []) + [category]
+        }
         guard saveLog(next) else { return nil }
         selectCategory(category)
         return category
@@ -508,6 +523,80 @@ final class TimeManager: ObservableObject {
         guard saveCategorySettings(settings, for: category) else { return false }
         selectActiveCategoryIfNeeded()
         return true
+    }
+
+    func categoryIsInUse(_ category: ActivityCategory) -> Bool {
+        active?.category == category || log.records.contains { $0.category == category }
+            || (log.plans?.contains { $0.category == category } ?? false)
+            || (log.cyclePlans?.values.contains { $0.contains { $0.category == category } } ?? false)
+    }
+
+    func categoryDeletionChoices(for category: ActivityCategory) -> [ActivityCategory] {
+        categories.filter { $0 != category }
+    }
+
+    func deleteCategory(_ category: ActivityCategory, movingTo replacement: ActivityCategory) -> Bool {
+        guard allCategories.contains(category) else { return true }
+        guard categoryDeletionChoices(for: category).contains(replacement) else {
+            problem = "请选择另一个启用的分类。"
+            return false
+        }
+        var settings = categorySettings
+        let existingReplacements = settings.deletedReplacements ?? [:]
+        settings.deletedReplacements = existingReplacements.mapValues { $0 == category ? replacement : $0 }
+        settings.deletedReplacements?[category.rawValue] = replacement
+        settings.inactive.remove(category)
+        settings.names.removeValue(forKey: category.rawValue)
+        settings.reviewGroups?.removeValue(forKey: category.rawValue)
+
+        var next = log
+        next.categorySettings = settings
+        next.customCategories?.removeAll { $0 == category }
+        if next.active?.category == category { next.active?.category = replacement }
+        let affectedRecords = next.records.filter { $0.category == category }
+        for index in next.records.indices where next.records[index].category == category {
+            next.records[index].reassignCategory(replacement)
+        }
+        let affectedPlans = (next.plans ?? []).filter { $0.category == category }
+        if var plans = next.plans {
+            for index in plans.indices where plans[index].category == category {
+                plans[index].category = replacement
+            }
+            next.plans = plans
+        }
+        migrateCycleCategories(from: category, to: replacement, in: &next)
+        queueReports(for: affectedRecords, affectingPlans: affectedPlans, in: &next)
+        guard saveLog(next) else { return false }
+        if selectedCategory == category { selectCategory(replacement) }
+        status = "已删除分类"
+        mirrorPending()
+        retryChangedReports()
+        exportScheduledReports()
+        return true
+    }
+
+    private func migrateCycleCategories(from category: ActivityCategory, to replacement: ActivityCategory,
+                                        in next: inout ActivityLog) {
+        guard var cycles = next.cyclePlans else { return }
+        let dateParser = ISO8601DateFormatter()
+        dateParser.formatOptions = [.withFullDate]
+        dateParser.timeZone = localCalendar.timeZone
+        var reports: [URL: PendingReview] = [:]
+        for (key, items) in cycles where items.contains(where: { $0.category == category }) {
+            cycles[key] = items.map { item in
+                var item = item
+                if item.category == category { item.category = replacement }
+                return item
+            }
+            let fields = key.split(separator: "|", maxSplits: 1)
+            if fields.count == 2, let period = ReviewPeriod(rawValue: String(fields[0])),
+               let date = dateParser.date(from: String(fields[1])) {
+                let url = ReviewWriter.url(for: period, date: date, directory: reviewDirectory)
+                reports[url] = PendingReview(period: period, date: date)
+            }
+        }
+        next.cyclePlans = cycles
+        queueExistingReports(reports, in: &next)
     }
 
     private func saveCategorySettings(_ settings: CategorySettings, for category: ActivityCategory) -> Bool {
@@ -569,6 +658,7 @@ final class TimeManager: ObservableObject {
 
     func saveCyclePlanItem(_ item: CyclePlanItem, for cycle: PlanCycle, date: Date) -> Bool {
         var updated = item
+        updated.category = currentCategory(item.category)
         updated.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !updated.title.isEmpty else {
             problem = "请填写计划名称。"
@@ -639,6 +729,7 @@ final class TimeManager: ObservableObject {
         }
         let existing = plans.first { $0.id == plan.id }
         var updated = plan
+        updated.category = currentCategory(plan.category)
         updated.notes = plan.notes.flatMap(normalizedReflection)
         if let existing {
             updated.reminderLink = existing.reminderLink
@@ -917,6 +1008,7 @@ final class TimeManager: ObservableObject {
 
     @discardableResult
     func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "") -> Bool {
+        let category = currentCategory(category)
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let activity = Activity(title: text.isEmpty ? categoryName(category) : text, category: category, start: start, end: end,
                                 reflection: normalizedReflection(reflection))
@@ -942,8 +1034,8 @@ final class TimeManager: ObservableObject {
         let previous = log.records[index]
         var edited = previous
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        edited.title = text.isEmpty ? categoryName(category) : text
-        edited.category = category
+        edited.category = currentCategory(category)
+        edited.title = text.isEmpty ? categoryName(edited.category) : text
         edited.reflection = normalizedReflection(reflection)
         let timeChanged = start != previous.start || end != previous.end
         if timeChanged {
