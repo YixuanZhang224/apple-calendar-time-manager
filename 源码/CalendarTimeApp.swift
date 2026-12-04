@@ -5,7 +5,7 @@ import EventKit
 import SwiftUI
 import UserNotifications
 
-private let cancelFocusMessage = "将丢弃本次未保存的计时，并停止这次计时的提醒。"
+private let cancelFocusMessage = "将丢弃本次计时及其中的心得，并停止这次计时的提醒。"
 
 @main
 struct CalendarTimeApp: App {
@@ -51,6 +51,16 @@ private final class CalendarTimeDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        manager.saveFocusReflection()
+        guard let request = manager.focusEndFallbackRequest() else { return .terminateNow }
+        Task {
+            await manager.scheduleFocusEndFallback(request)
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 
     private func openMainWindow() {
         if let showMainWindow {
@@ -693,12 +703,14 @@ private struct FocusCard: View {
     let writeReflection: (Activity) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var cancellingStart: Date?
+    @State private var writingReflectionFor: Date?
 
     private var idle: Bool { manager.active == nil && manager.focusBreak == nil }
     private var isRest: Bool { manager.focusBreak != nil }
     private var clock: FocusClock? { manager.active?.timer ?? manager.focusBreak?.clock }
-    private var preset: FocusPreset? { idle ? manager.selectedPreset : manager.active?.preset }
-    private var target: TimeInterval? { manager.focusBreak?.target ?? preset?.target }
+    private var target: TimeInterval? {
+        manager.focusBreak?.target ?? (idle ? manager.selectedFocusTiming?.target : manager.active?.focusTiming?.target)
+    }
     private var elapsed: TimeInterval { clock?.elapsed(at: manager.timerNow) ?? 0 }
     private var paused: Bool { clock != nil && clock?.runningSince == nil }
     private var paper: Color { tone(light: 0xf9f7ef, dark: 0x17231f) }
@@ -740,12 +752,23 @@ private struct FocusCard: View {
                             ForEach(manager.categories) { Text(manager.categoryName($0)).tag($0) }
                         }.labelsHidden().frame(maxWidth: 125)
                     }
-                    if let preset {
-                        Picker("专注 / 休息（分钟）", selection: Binding(
+                    if let preset = manager.selectedPreset {
+                        Picker("专注时长（分钟）", selection: Binding(
                             get: { preset }, set: { manager.selectedPreset = $0 }
                         )) {
                             ForEach(FocusPreset.allCases) { Text($0.label).tag($0) }
-                        }.pickerStyle(.segmented)
+                        }
+                        .pickerStyle(.segmented)
+                        if preset == .custom {
+                            HStack(spacing: 10) {
+                                TimerDurationField(label: "专注", unit: "分钟", range: FocusTiming.focusRange,
+                                                   value: $manager.customFocusMinutes)
+                                TimerDurationField(label: "休息", unit: "分钟", range: FocusTiming.breakRange,
+                                                   value: $manager.customBreakMinutes)
+                            }
+                        } else {
+                            Text("休息 \(preset.timing.breakMinutes) 分钟").font(.caption).foregroundStyle(muted)
+                        }
                     }
                 } else if let active = manager.active {
                     HStack(spacing: 8) {
@@ -758,7 +781,7 @@ private struct FocusCard: View {
                 }
                 HStack {
                     if idle {
-                        primary(preset == nil ? "开始计时" : "开始专注", icon: "play.fill") { begin() }
+                        primary(manager.selectedPreset == nil ? "开始计时" : "开始专注", icon: "play.fill") { begin() }
                     } else if isRest, clock == nil {
                         primary("开始休息", icon: "play.fill") { manager.startBreak() }
                     } else {
@@ -770,6 +793,12 @@ private struct FocusCard: View {
                         Button("跳过休息") { manager.skipBreak() }
                     } else if let active = manager.active {
                         Button("结束并记录") { manager.finish() }
+                        if writingReflectionFor != active.start {
+                            Button("即时心得", systemImage: "square.and.pencil") {
+                                writingReflectionFor = active.start
+                            }
+                            .buttonStyle(.borderless)
+                        }
                         Button("取消计时") { cancellingStart = active.start }
                             .buttonStyle(.borderless)
                     }
@@ -778,6 +807,12 @@ private struct FocusCard: View {
                         Button("写执行心得", systemImage: "square.and.pencil") { writeReflection(record) }
                             .help(record.title)
                     }
+                }
+                if let active = manager.active, writingReflectionFor == active.start {
+                    FocusReflectionEditor(manager: manager, startedAt: active.start) {
+                        writingReflectionFor = nil
+                    }
+                    .id(active.start)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -838,6 +873,79 @@ private struct FocusCard: View {
     private func begin() {
         manager.start(manager.selectedCategory, title: title, preset: manager.selectedPreset)
         if manager.active != nil { title = "" }
+    }
+}
+
+private struct FocusReflectionEditor: View {
+    let manager: TimeManager
+    let startedAt: Date
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("即时心得").font(.caption.weight(.semibold))
+                Spacer()
+                Button("完成") {
+                    if manager.saveFocusReflection() { close() }
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("完成即时心得")
+            }
+            FocusReflectionTextArea(initialText: manager.focusReflectionText) { text in
+                manager.updateFocusReflectionDraft(text, startedAt: startedAt)
+            }
+            .frame(height: 90)
+            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+        }
+    }
+}
+
+private struct FocusReflectionTextArea: NSViewRepresentable {
+    let initialText: String
+    let onChange: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onChange: onChange)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        guard let textView = scrollView.documentView as? NSTextView else { return scrollView }
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .textColor
+        textView.insertionPointColor = .textColor
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.string = initialText
+        textView.setAccessibilityLabel("即时心得内容")
+        textView.delegate = context.coordinator
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView, let window = textView.window else { return }
+            window.makeFirstResponder(textView)
+            textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        // The text view owns its text and selection while the timer refreshes.
+        context.coordinator.onChange = onChange
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var onChange: (String) -> Void
+
+        init(onChange: @escaping (String) -> Void) {
+            self.onChange = onChange
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView, !textView.hasMarkedText() else { return }
+            onChange(textView.string)
+        }
     }
 }
 
@@ -1581,6 +1689,85 @@ private struct ReviewTrendChart: View {
     }
 }
 
+private struct TimerDurationField: View {
+    let label: String
+    let unit: String
+    let range: ClosedRange<Int>
+    @Binding var value: Int
+
+    var body: some View {
+        Stepper(value: $value, in: range) {
+            HStack(spacing: 5) {
+                Text(label)
+                TextField(label, value: Binding(
+                    get: { value },
+                    set: { value = min(max($0, range.lowerBound), range.upperBound) }
+                ), format: .number.grouping(.never))
+                .textFieldStyle(.roundedBorder)
+                .monospacedDigit()
+                .frame(width: 53)
+                Text(unit).foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize()
+    }
+}
+
+private struct FocusTimerSettings: View {
+    @ObservedObject var manager: TimeManager
+    @AppStorage(FocusCompletionOptions.popupKey) private var showsPopup = true
+    @AppStorage(FocusCompletionOptions.secondsKey) private var popupDuration = FocusCompletionDuration.oneMinute
+    @AppStorage(FocusCompletionOptions.enabledSoundKey) private var playsSound = true
+    @AppStorage(FocusCompletionOptions.soundKey) private var sound = FocusCompletionSound.tink
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("专注计时").font(.headline)
+            Picker("休息方式", selection: $manager.breakMode) {
+                ForEach(FocusBreakMode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 340, alignment: .leading)
+
+            Divider()
+            Text("计时结束提醒").font(.subheadline.weight(.medium))
+            Text("手动结束和番茄专注到点时提醒。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                Toggle("显示弹窗", isOn: $showsPopup)
+                Picker("显示时长", selection: $popupDuration) {
+                    ForEach(FocusCompletionDuration.allCases) { Text($0.label).tag($0) }
+                }
+                .frame(maxWidth: 210, alignment: .leading)
+                .disabled(!showsPopup)
+            }
+            HStack(spacing: 14) {
+                Toggle("播放声音", isOn: $playsSound)
+                Picker("音效", selection: $sound) {
+                    ForEach(FocusCompletionSound.allCases) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .accessibilityLabel("结束提醒音效")
+                .frame(width: 110)
+                Button("试听", systemImage: "speaker.wave.2") { manager.previewFocusCompletionSound(sound) }
+            }
+            Button("预览结束提醒") { manager.previewFocusCompletion() }
+                .disabled(!showsPopup && !playsSound)
+
+            Divider()
+            Toggle("正计时每满 25 分钟提醒", isOn: $manager.focusRemindersEnabled)
+            if !manager.hasNotificationAccess {
+                if manager.notificationAccess == .denied {
+                    Text("在系统通知设置中允许通知后，可接收正计时阶段和休息结束提醒。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button("允许系统计时通知") { manager.requestFocusNotificationPermission() }
+                }
+            }
+        }
+    }
+}
+
 private struct SettingsView: View {
     @ObservedObject var manager: TimeManager
 
@@ -1615,21 +1802,9 @@ private struct SettingsView: View {
             .padding(16)
             .cardBackground()
 
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("正计时每满 25 分钟提醒", isOn: $manager.focusRemindersEnabled)
-                Text("暂停期间不累计，恢复后继续计算。番茄倒计时会在专注或休息结束时提醒。")
-                    .foregroundStyle(.secondary)
-                if manager.focusRemindersEnabled, !manager.hasNotificationAccess {
-                    if manager.notificationAccess == .denied {
-                        Text("请在系统设置的「通知」中允许发送通知。")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("允许计时通知") { manager.requestFocusNotificationPermission() }
-                    }
-                }
-            }
-            .padding(16)
-            .cardBackground()
+            FocusTimerSettings(manager: manager)
+                .padding(16)
+                .cardBackground()
 
             VStack(alignment: .leading, spacing: 12) {
                 Text("自动复盘").font(.headline)

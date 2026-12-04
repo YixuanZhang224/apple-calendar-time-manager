@@ -85,26 +85,40 @@ struct ActivityCategory: RawRepresentable, Codable, CaseIterable, Hashable, Iden
     var calendarName: String { Self.prefix + name }
 }
 
+struct FocusTiming: Codable, Equatable {
+    static let focusRange = 1...240
+    static let breakRange = 1...120
+
+    let minutes: Int
+    let breakMinutes: Int
+
+    init(minutes: Int, breakMinutes: Int) {
+        self.minutes = min(max(minutes, Self.focusRange.lowerBound), Self.focusRange.upperBound)
+        self.breakMinutes = min(max(breakMinutes, Self.breakRange.lowerBound), Self.breakRange.upperBound)
+    }
+
+    var target: TimeInterval { TimeInterval(minutes) * 60 }
+}
+
 enum FocusPreset: String, CaseIterable, Codable, Identifiable {
-    case standard, deep, quick
+    case quick, standard, deep, custom
 
     var id: Self { self }
-    var minutes: Int {
+    var timing: FocusTiming {
         switch self {
-        case .standard: return 25
-        case .deep: return 50
-        case .quick: return 10
+        case .quick: return FocusTiming(minutes: 10, breakMinutes: 2)
+        case .standard, .custom: return FocusTiming(minutes: 25, breakMinutes: 5)
+        case .deep: return FocusTiming(minutes: 50, breakMinutes: 10)
         }
     }
-    var breakMinutes: Int {
-        switch self {
-        case .standard: return 5
-        case .deep: return 10
-        case .quick: return 2
-        }
-    }
-    var label: String { "\(minutes) / \(breakMinutes)" }
-    var target: TimeInterval { TimeInterval(minutes * 60) }
+    var label: String { self == .custom ? "自定义" : String(timing.minutes) }
+}
+
+enum FocusBreakMode: String, CaseIterable, Identifiable {
+    case automatic = "自动休息"
+    case manual = "手动休息"
+
+    var id: Self { self }
 }
 
 struct FocusSpan: Codable {
@@ -165,7 +179,10 @@ struct ActiveActivity: Codable {
     var planID: UUID?
     var preset: FocusPreset?
     var clock: FocusClock?
+    var reflection: String?
+    var customTiming: FocusTiming?
     var timer: FocusClock { clock ?? FocusClock(runningSince: start) }
+    var focusTiming: FocusTiming? { customTiming ?? preset?.timing }
 }
 
 struct Activity: Identifiable, Codable {

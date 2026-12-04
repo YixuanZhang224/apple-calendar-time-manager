@@ -58,11 +58,22 @@ final class TimeManager: ObservableObject {
     @Published var problem: String?
     @Published var selectedCategory: ActivityCategory = .research
     @Published var selectedPreset: FocusPreset? = .standard
+    @Published var customFocusMinutes = 25 {
+        didSet { defaults.set(customFocusMinutes, forKey: "customFocusMinutes") }
+    }
+    @Published var customBreakMinutes = 5 {
+        didSet { defaults.set(customBreakMinutes, forKey: "customBreakMinutes") }
+    }
+    @Published var breakMode = FocusBreakMode.manual {
+        didSet { defaults.set(breakMode.rawValue, forKey: "focusBreakMode") }
+    }
     @Published private(set) var timerNow = Date()
     @Published private(set) var menuBarTitle = ""
     @Published private(set) var latestFinishedID: UUID?
     @Published private(set) var reviewDirectory = AppPaths.defaultReports
     private var keepDeadlineNotificationUntil = Date.distantPast
+    private var focusReflectionDraft: String?
+    private var focusReflectionSaveTask: Task<Void, Never>?
 
     @Published var autoExport = true {
         didSet {
@@ -94,6 +105,7 @@ final class TimeManager: ObservableObject {
     #if os(macOS)
     private let hadExistingLog: Bool
     private var connectingCalendarServices = false
+    private let completionReminder = FocusCompletionReminder()
     #endif
     private let notifications = UNUserNotificationCenter.current()
     private let notificationID = "nightly-review"
@@ -105,6 +117,13 @@ final class TimeManager: ObservableObject {
 
     var active: ActiveActivity? { log.active }
     var focusBreak: FocusBreak? { log.focusBreak }
+    var selectedFocusTiming: FocusTiming? {
+        selectedPreset == .custom ? customFocusTiming : selectedPreset?.timing
+    }
+    private var customFocusTiming: FocusTiming {
+        FocusTiming(minutes: customFocusMinutes, breakMinutes: customBreakMinutes)
+    }
+
     var roundNumber: Int { (log.completedRounds ?? 0) % 4 + 1 }
     var plans: [WorkPlan] { (log.plans ?? []).sorted { $0.start < $1.start } }
     var allCategories: [ActivityCategory] {
@@ -175,6 +194,14 @@ final class TimeManager: ObservableObject {
         selectedCategory = ActivityCategory(rawValue: defaults.string(forKey: "category") ?? "") ?? .research
         _autoExport = Published(initialValue: defaults.object(forKey: "autoExport") as? Bool ?? true)
         _focusRemindersEnabled = Published(initialValue: defaults.object(forKey: "focusRemindersEnabled") as? Bool ?? true)
+        let timing = FocusTiming(minutes: defaults.object(forKey: "customFocusMinutes") as? Int ?? 25,
+                                 breakMinutes: defaults.object(forKey: "customBreakMinutes") as? Int ?? 5)
+        _customFocusMinutes = Published(initialValue: timing.minutes)
+        _customBreakMinutes = Published(initialValue: timing.breakMinutes)
+        breakMode = FocusBreakMode(rawValue: defaults.string(forKey: "focusBreakMode") ?? "") ?? .manual
+        #if os(macOS)
+        notifications.removePendingNotificationRequests(withIdentifiers: [FocusCompletionReminder.quitNotificationID])
+        #endif
         notifications.delegate = foregroundNotifications
         _sourceSelection = Published(initialValue: defaults.string(forKey: "calendarSource") ?? "")
         let hour = defaults.object(forKey: "reviewHour") as? Int ?? 21
@@ -230,7 +257,8 @@ final class TimeManager: ObservableObject {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         var next = log
         next.active = ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
-                                     start: now, planID: planID, preset: preset)
+                                     start: now, planID: planID, preset: preset == .custom ? .standard : preset,
+                                     customTiming: preset == .custom ? customFocusTiming : nil)
         if saveLog(next) {
             if isCategoryActive(category) { selectCategory(category) }
             status = "已开始计时"
@@ -396,9 +424,9 @@ final class TimeManager: ObservableObject {
         let now = Date.now
         if active != nil || focusBreak != nil {
             if Int(timerNow.timeIntervalSinceReferenceDate) != Int(now.timeIntervalSinceReferenceDate) { timerNow = now }
-            if let active, let preset = active.preset,
-               let end = active.timer.deadline(for: preset.target), end <= now {
-                finish(at: end, completed: preset)
+            if let active, let timing = active.focusTiming,
+               let end = active.timer.deadline(for: timing.target), end <= now {
+                finish(at: end, completed: timing)
             } else if let rest = focusBreak, let end = rest.clock?.deadline(for: rest.target), end <= now {
                 skipBreak(completed: true)
             }
@@ -407,7 +435,7 @@ final class TimeManager: ObservableObject {
         if let active {
             let title = Self.menuTitle(active.title)
             let elapsed = active.timer.elapsed(at: now)
-            let remaining = active.preset.map { $0.target - elapsed }
+            let remaining = active.focusTiming.map { $0.target - elapsed }
             let pause = active.timer.runningSince == nil ? "暂停 " : ""
             label = "\(title) · \(pause)\(remaining == nil ? "" : "剩余 ")\(focusTimeText(remaining ?? elapsed, countdown: remaining != nil))"
         } else if let rest = focusBreak, let clock = rest.clock {
@@ -466,11 +494,47 @@ final class TimeManager: ObservableObject {
         updateFocusReminders()
     }
 
+    var focusReflectionText: String { focusReflectionDraft ?? active?.reflection ?? "" }
+
+    func updateFocusReflectionDraft(_ text: String, startedAt start: Date) {
+        guard active?.start == start else { return }
+        focusReflectionDraft = text
+        focusReflectionSaveTask?.cancel()
+        focusReflectionSaveTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            self?.saveFocusReflection()
+        }
+    }
+
+    @discardableResult
+    func saveFocusReflection() -> Bool {
+        focusReflectionSaveTask?.cancel()
+        focusReflectionSaveTask = nil
+        guard let draft = focusReflectionDraft, var current = active else { return true }
+        let note = normalizedReflection(draft)
+        guard current.reflection != note else { return true }
+        current.reflection = note
+        var next = log
+        next.active = current
+        return saveLog(next)
+    }
+
+    private func clearFocusReflectionDraft() {
+        focusReflectionSaveTask?.cancel()
+        focusReflectionSaveTask = nil
+        focusReflectionDraft = nil
+    }
+
     func cancelFocus(startedAt start: Date) {
         guard active?.start == start else { return }
         var next = log
         next.active = nil
         guard saveLog(next) else { return }
+        clearFocusReflectionDraft()
         focusReminders.update(start: nil)
         status = "已取消计时"
         tickTimer()
@@ -478,15 +542,15 @@ final class TimeManager: ObservableObject {
 
     func finish() {
         guard let active else { return }
-        if let preset = active.preset, let deadline = active.timer.deadline(for: preset.target), deadline <= .now {
-            finish(at: deadline, completed: preset)
+        if let timing = active.focusTiming, let deadline = active.timer.deadline(for: timing.target), deadline <= .now {
+            finish(at: deadline, completed: timing)
         } else {
             finish(at: .now, completed: nil)
         }
         tickTimer()
     }
 
-    private func finish(at end: Date, completed: FocusPreset?) {
+    private func finish(at end: Date, completed: FocusTiming?) {
         guard let current = active else { return }
         let spans = current.timer.recordedSpans(until: end)
         var next = log
@@ -494,21 +558,34 @@ final class TimeManager: ObservableObject {
         if let completed {
             let rounds = (next.completedRounds ?? 0) + 1
             next.completedRounds = rounds
-            next.focusBreak = FocusBreak(minutes: rounds % 4 == 0 ? 15 : completed.breakMinutes)
+            let minutes = current.customTiming == nil && rounds % 4 == 0 ? 15 : completed.breakMinutes
+            let clock = breakMode == .automatic ? FocusClock(runningSince: .now) : nil
+            next.focusBreak = FocusBreak(minutes: minutes, clock: clock)
         }
         guard let first = spans.first, let last = spans.last else {
-            if saveLog(next) { updateFocusReminders() }
+            if saveLog(next) {
+                clearFocusReflectionDraft()
+                updateFocusReminders()
+            }
             return
         }
         let activity = Activity(title: current.title, category: current.category, start: first.start, end: last.end,
-                                planID: current.planID, segments: spans.count > 1 ? spans : nil)
+                                planID: current.planID, segments: spans.count > 1 ? spans : nil,
+                                reflection: normalizedReflection(focusReflectionText))
         next.records.append(activity)
         queueReports(for: [activity], in: &next)
         guard saveLog(next) else { return }
+        clearFocusReflectionDraft()
         latestFinishedID = activity.id
+        #if !os(macOS)
         if completed != nil { keepDeadlineNotificationUntil = .now.addingTimeInterval(2) }
+        #endif
         updateFocusReminders()
         status = "已记录 \(durationText(activity.elapsed))"
+        #if os(macOS)
+        let message = completed == nil ? "计时结束" : "本轮专注结束"
+        showFocusCompletion(title: message, detail: status)
+        #endif
         mirrorPending()
         retryChangedReports()
         exportScheduledReports()
@@ -1234,6 +1311,36 @@ final class TimeManager: ObservableObject {
         }
     }
 
+    #if os(macOS)
+    func previewFocusCompletion() {
+        showFocusCompletion(title: "提醒预览", detail: "计时结束时会显示提醒")
+    }
+
+    func previewFocusCompletionSound(_ sound: FocusCompletionSound) {
+        completionReminder.play(sound)
+    }
+
+    private func showFocusCompletion(title: String, detail: String) {
+        completionReminder.present(title: title, detail: detail, options: FocusCompletionOptions(defaults: defaults))
+    }
+
+    func focusEndFallbackRequest() -> UNNotificationRequest? {
+        guard hasNotificationAccess, let active, let timing = active.focusTiming,
+              let deadline = active.timer.deadline(for: timing.target), deadline > .now else { return nil }
+        let options = FocusCompletionOptions(defaults: defaults)
+        guard options.showsPopup else { return nil }
+        let content = UNMutableNotificationContent()
+        content.title = "本轮专注结束"
+        if options.playsSound { content.sound = .default }
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, deadline.timeIntervalSinceNow), repeats: false)
+        return UNNotificationRequest(identifier: FocusCompletionReminder.quitNotificationID, content: content, trigger: trigger)
+    }
+
+    func scheduleFocusEndFallback(_ request: UNNotificationRequest) async {
+        try? await notifications.add(request)
+    }
+    #endif
+
     private func updateFocusReminders() {
         guard Date.now >= keepDeadlineNotificationUntil else {
             Task { [weak self] in
@@ -1246,8 +1353,12 @@ final class TimeManager: ObservableObject {
             focusReminders.update(start: nil)
             return
         }
-        if let active, let preset = active.preset {
-            focusReminders.update(start: nil, deadline: active.timer.deadline(for: preset.target), rest: false)
+        if let active, let timing = active.focusTiming {
+            #if os(macOS)
+            focusReminders.update(start: nil)
+            #else
+            focusReminders.update(start: nil, deadline: active.timer.deadline(for: timing.target), rest: false)
+            #endif
         } else if let rest = focusBreak {
             focusReminders.update(start: nil, deadline: rest.clock?.deadline(for: rest.target), rest: true)
         } else {

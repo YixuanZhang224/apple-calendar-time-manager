@@ -118,3 +118,149 @@ final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDe
         [.banner, .list, .sound]
     }
 }
+
+#if os(macOS)
+import AppKit
+import SwiftUI
+
+enum FocusCompletionSound: String, CaseIterable, Identifiable {
+    case tink = "Tink"
+    case glass = "Glass"
+    case pop = "Pop"
+    case ping = "Ping"
+
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .tink: return "轻响"
+        case .glass: return "玻璃声"
+        case .pop: return "气泡声"
+        case .ping: return "清铃声"
+        }
+    }
+}
+
+enum FocusCompletionDuration: Int, CaseIterable, Identifiable {
+    case oneMinute = 60
+    case fiveMinutes = 300
+    case halfHour = 1800
+    case unlimited = 0
+
+    var id: Self { self }
+    var seconds: Int? { self == .unlimited ? nil : rawValue }
+    var label: String {
+        switch self {
+        case .oneMinute: return "1 分钟"
+        case .fiveMinutes: return "5 分钟"
+        case .halfHour: return "30 分钟"
+        case .unlimited: return "不限时"
+        }
+    }
+}
+
+struct FocusCompletionOptions {
+    static let popupKey = "focusCompletionPopup"
+    static let secondsKey = "focusCompletionSeconds"
+    static let enabledSoundKey = "focusCompletionSoundEnabled"
+    static let soundKey = "focusCompletionSound"
+    let showsPopup: Bool
+    let duration: FocusCompletionDuration
+    let playsSound: Bool
+    let sound: FocusCompletionSound
+
+    init(defaults: UserDefaults) {
+        showsPopup = defaults.object(forKey: Self.popupKey) as? Bool ?? true
+        let storedSeconds = defaults.object(forKey: Self.secondsKey) as? Int
+        duration = storedSeconds.flatMap(FocusCompletionDuration.init(rawValue:)) ?? .oneMinute
+        playsSound = defaults.object(forKey: Self.enabledSoundKey) as? Bool ?? true
+        sound = FocusCompletionSound(rawValue: defaults.string(forKey: Self.soundKey) ?? "") ?? .tink
+    }
+}
+
+@MainActor
+final class FocusCompletionReminder {
+    static let quitNotificationID = "focus-completion-after-quit"
+    private var panel: NSPanel?
+    private var dismissTask: Task<Void, Never>?
+    private var playback: NSSound?
+
+    func play(_ sound: FocusCompletionSound) {
+        playback?.stop()
+        let url = URL(filePath: "/System/Library/Sounds/\(sound.rawValue).aiff")
+        playback = NSSound(named: NSSound.Name(sound.rawValue)) ?? NSSound(contentsOf: url, byReference: true)
+        playback?.play()
+    }
+
+    func present(title: String, detail: String, options: FocusCompletionOptions) {
+        if options.playsSound { play(options.sound) }
+        guard options.showsPopup,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        else { return }
+
+        dismiss()
+        let width: CGFloat = 320
+        let height: CGFloat = 84
+        let position = screen.visibleFrame
+        let frame = NSRect(x: position.maxX - width - 16, y: position.maxY - height - 16, width: width, height: height)
+        let banner = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        banner.title = title
+        banner.isReleasedWhenClosed = false
+        banner.level = .floating
+        banner.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        banner.hidesOnDeactivate = false
+        banner.isOpaque = false
+        banner.backgroundColor = .clear
+        banner.hasShadow = true
+        banner.contentView = NSHostingView(rootView: FocusCompletionBanner(title: title, detail: detail) { [weak self] in
+            self?.dismiss()
+        })
+        panel = banner
+        banner.orderFrontRegardless()
+
+        guard let seconds = options.duration.seconds else { return }
+        dismissTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(seconds))
+            } catch { return }
+            self?.dismiss()
+        }
+    }
+
+    private func dismiss() {
+        dismissTask?.cancel()
+        dismissTask = nil
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
+private struct FocusCompletionBanner: View {
+    let title: String
+    let detail: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "timer")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                Text(detail).font(.subheadline).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button(action: dismiss) {
+                Image(systemName: "xmark").padding(5)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("关闭计时结束提醒")
+        }
+        .padding(.horizontal, 15)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary).allowsHitTesting(false) }
+    }
+}
+#endif
