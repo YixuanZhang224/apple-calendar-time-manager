@@ -124,6 +124,14 @@ final class TimeManager: ObservableObject {
         categorySettings.name(for: category)
     }
 
+    func reviewGroup(for category: ActivityCategory) -> ReviewCategoryGroup {
+        categorySettings.reviewGroup(for: category)
+    }
+
+    func reviewCategories(in group: ReviewCategoryGroup) -> Set<ActivityCategory> {
+        Set(allCategories.filter { reviewGroup(for: $0) == group })
+    }
+
     func isCategoryActive(_ category: ActivityCategory) -> Bool {
         !categorySettings.inactive.contains(category)
     }
@@ -260,6 +268,15 @@ final class TimeManager: ObservableObject {
         return saveCategorySettings(settings, for: category)
     }
 
+    func setReviewGroup(_ group: ReviewCategoryGroup, for category: ActivityCategory) -> Bool {
+        guard reviewGroup(for: category) != group else { return true }
+        var settings = categorySettings
+        var groups = settings.reviewGroups ?? [:]
+        groups[category.rawValue] = group == ReviewCategoryGroup.defaultGroup(for: category) ? nil : group
+        settings.reviewGroups = groups.isEmpty ? nil : groups
+        return saveCategorySettings(settings, for: category)
+    }
+
     func setCategoryActive(_ category: ActivityCategory, active: Bool) -> Bool {
         guard isCategoryActive(category) != active else { return true }
         var settings = categorySettings
@@ -366,10 +383,8 @@ final class TimeManager: ObservableObject {
         if let previous { updated.removeAll { $0.id == previous.id } }
         if let plan { updated.append(plan) }
         next.plans = updated
-        let ranges = [plan, previous].compactMap { $0 }.map {
-            Activity(title: $0.title, category: $0.category, start: $0.start, end: $0.end)
-        }
-        queueReports(for: ranges, in: &next)
+        let unlinked = plan == nil ? previous.map { removed in next.records.filter { $0.planID == removed.id } } ?? [] : []
+        queueReports(for: unlinked, affectingPlans: [plan, previous].compactMap { $0 }, in: &next)
         guard saveLog(next) else { return false }
         status = message
         retryChangedReports()
@@ -449,6 +464,16 @@ final class TimeManager: ObservableObject {
         status = completed ? "休息结束" : "已跳过休息"
         if !completed { tickTimer() }
         updateFocusReminders()
+    }
+
+    func cancelFocus(startedAt start: Date) {
+        guard active?.start == start else { return }
+        var next = log
+        next.active = nil
+        guard saveLog(next) else { return }
+        focusReminders.update(start: nil)
+        status = "已取消计时"
+        tickTimer()
     }
 
     func finish() {
@@ -539,6 +564,22 @@ final class TimeManager: ObservableObject {
         return commitRecordEdit(edited, at: index, timingChanged: calendarChanged)
     }
 
+    func setRecordPlan(_ id: UUID, planID: UUID?) -> Bool {
+        guard let index = log.records.firstIndex(where: { $0.id == id }) else {
+            problem = "这条计时记录已不存在。"
+            return false
+        }
+        if let planID, !(log.plans ?? []).contains(where: { $0.id == planID }) {
+            problem = "这个计划已不存在，请重新选择。"
+            return false
+        }
+        var record = log.records[index]
+        guard record.planID != planID else { return true }
+        record.planID = planID
+        return commitRecordEdit(record, at: index, timingChanged: false,
+                                message: planID == nil ? "已解除计划关联" : "已关联计时与计划")
+    }
+
     func saveReflection(_ reflection: String, for id: UUID) -> Bool {
         guard let index = log.records.firstIndex(where: { $0.id == id }) else { return false }
         var edited = log.records[index]
@@ -548,7 +589,8 @@ final class TimeManager: ObservableObject {
         return commitRecordEdit(edited, at: index, timingChanged: false)
     }
 
-    private func commitRecordEdit(_ record: Activity, at index: Int, timingChanged: Bool) -> Bool {
+    private func commitRecordEdit(_ record: Activity, at index: Int, timingChanged: Bool,
+                                  message: String? = nil) -> Bool {
         let previous = log.records[index]
         let shouldMirror = timingChanged || (syncReflectionsToCalendar && record.reflection != previous.reflection)
         var edited = record
@@ -557,7 +599,7 @@ final class TimeManager: ObservableObject {
         next.records[index] = edited
         queueReports(for: [previous, edited], in: &next)
         guard saveLog(next) else { return false }
-        status = timingChanged ? "已更新计时记录" : "已保存执行心得"
+        status = message ?? (timingChanged ? "已更新计时记录" : "已保存执行心得")
         if shouldMirror { mirrorPending() }
         retryChangedReports()
         exportScheduledReports()
@@ -1110,8 +1152,13 @@ final class TimeManager: ObservableObject {
     }
     #endif
 
-    private func queueReports(for records: [Activity], in next: inout ActivityLog) {
-        let reports = ReviewWriter.affectedReports(by: records, directory: reviewDirectory)
+    private func queueReports(for records: [Activity], affectingPlans plans: [WorkPlan] = [],
+                              in next: inout ActivityLog) {
+        let linkedIDs = Set(records.compactMap(\.planID))
+        let relatedPlans = plans + (next.plans ?? []).filter { linkedIDs.contains($0.id) }
+        let spans = records.map { FocusSpan(start: $0.start, end: $0.end) }
+            + relatedPlans.map { FocusSpan(start: $0.start, end: $0.end) }
+        let reports = ReviewWriter.affectedReports(by: spans, directory: reviewDirectory)
         let existing = reports.keys.filter { FileManager.default.fileExists(atPath: $0.path) }
         if !existing.isEmpty {
             let changes = existing.compactMap { url -> PendingReview? in

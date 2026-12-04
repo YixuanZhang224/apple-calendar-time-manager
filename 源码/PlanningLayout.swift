@@ -54,10 +54,11 @@ struct PlanningDay: Identifiable, Equatable {
         interval = ReviewPeriod.day.interval(at: date)
     }
 
-    static func week(at date: Date) -> [Self] {
-        let start = ReviewPeriod.week.interval(at: date).start
-        return (0..<7).compactMap { offset in
-            localCalendar.date(byAdding: .day, value: offset, to: start).map { Self(at: $0) }
+    static func days(in period: DateInterval) -> [Self] {
+        let calendar = localCalendar
+        let count = calendar.dateComponents([.day], from: period.start, to: period.end).day ?? 0
+        return (0..<count).compactMap { offset in
+            calendar.date(byAdding: .day, value: offset, to: period.start).map { Self(at: $0) }
         }
     }
 

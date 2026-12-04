@@ -5,6 +5,8 @@ import EventKit
 import SwiftUI
 import UserNotifications
 
+private let cancelFocusMessage = "将丢弃本次未保存的计时，并停止这次计时的提醒。"
+
 @main
 struct CalendarTimeApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: CalendarTimeDelegate
@@ -125,6 +127,7 @@ private final class TimerStatusMenu: NSObject {
             let finish = action("结束并记录", #selector(finishTimer), key: "\r")
             finish.keyEquivalentModifierMask = []
             menu.addItem(finish)
+            menu.addItem(action("取消计时…", #selector(cancelTimer)))
         } else if let rest = manager.focusBreak {
             if let clock = rest.clock {
                 menu.addItem(action(clock.runningSince == nil ? "继续休息" : "暂停休息", #selector(togglePause)))
@@ -161,6 +164,18 @@ private final class TimerStatusMenu: NSObject {
 
     @objc private func togglePause() { manager.togglePause() }
     @objc private func finishTimer() { manager.finish() }
+    @objc private func cancelTimer() {
+        guard let active = manager.active else { return }
+        let alert = NSAlert()
+        alert.messageText = "取消本次计时？"
+        alert.informativeText = cancelFocusMessage
+        alert.addButton(withTitle: "保留计时")
+        alert.addButton(withTitle: "取消计时").hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn {
+            manager.cancelFocus(startedAt: active.start)
+        }
+    }
     @objc private func beginBreak() { manager.startBreak() }
     @objc private func skipBreak() { manager.skipBreak() }
     @objc private func startPomodoro() {
@@ -561,7 +576,7 @@ private struct CategoryManagerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("管理分类").font(.title3.weight(.semibold))
-            Text("停用的分类会从新建选项收起，仍可在历史记录和复盘中查看。")
+            Text("复盘分组决定「工作」和「休息」快捷筛选包含哪些分类。停用的分类仍可在复盘中查看。")
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 0) {
@@ -613,6 +628,19 @@ private struct CategoryManagerView: View {
                     Text("已停用").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Picker("复盘分组", selection: Binding(
+                    get: { manager.reviewGroup(for: category) },
+                    set: { group in
+                        error = nil
+                        if !manager.setReviewGroup(group, for: category) { showError() }
+                    }
+                )) {
+                    ForEach(ReviewCategoryGroup.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .frame(width: 102)
+                .accessibilityLabel("复盘分组 \(name)")
+                .help("调整 \(name) 的复盘分组")
                 Button("改名") {
                     error = nil
                     editedName = name
@@ -664,6 +692,7 @@ private struct FocusCard: View {
     let addRecord: () -> Void
     let writeReflection: (Activity) -> Void
     @Environment(\.colorScheme) private var scheme
+    @State private var cancellingStart: Date?
 
     private var idle: Bool { manager.active == nil && manager.focusBreak == nil }
     private var isRest: Bool { manager.focusBreak != nil }
@@ -739,8 +768,10 @@ private struct FocusCard: View {
                     }
                     if isRest {
                         Button("跳过休息") { manager.skipBreak() }
-                    } else if !idle {
+                    } else if let active = manager.active {
                         Button("结束并记录") { manager.finish() }
+                        Button("取消计时") { cancellingStart = active.start }
+                            .buttonStyle(.borderless)
                     }
                     if manager.active == nil, let id = manager.latestFinishedID,
                        let record = manager.log.records.first(where: { $0.id == id }), record.reflection == nil {
@@ -755,6 +786,14 @@ private struct FocusCard: View {
         .foregroundStyle(ink)
         .background(paper, in: RoundedRectangle(cornerRadius: 18))
         .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(tone(light: 0xdddcd2, dark: 0x3a4b43)).allowsHitTesting(false) }
+        .alert("取消本次计时？", isPresented: Binding(
+            get: { cancellingStart != nil }, set: { if !$0 { cancellingStart = nil } }
+        ), presenting: cancellingStart) { start in
+            Button("保留计时", role: .cancel) {}
+            Button("取消计时", role: .destructive) { manager.cancelFocus(startedAt: start) }
+        } message: { _ in
+            Text(cancelFocusMessage)
+        }
     }
 
     private var dial: some View {
@@ -811,6 +850,7 @@ private struct ActivityRow: View {
     var showsUnplanned = false
     let edit: () -> Void
     @State private var draft = ""
+    @State private var showingPlanLink = false
     @FocusState private var reflectionFocused: Bool
 
     private var isEditing: Bool { editingReflection == record.id }
@@ -818,6 +858,7 @@ private struct ActivityRow: View {
     var body: some View {
         let start = calendarDate(max(record.start, interval.start), format: "HH:mm")
         let end = calendarDate(min(record.end, interval.end), format: "HH:mm")
+        let linked = record.planID.flatMap { id in manager.log.plans?.first { $0.id == id } }
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 CategoryDot(category: record.category)
@@ -830,6 +871,14 @@ private struct ActivityRow: View {
                 Spacer(minLength: 0)
                 Text(durationText(creditedDuration ?? record.duration(in: interval)))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Button {
+                    showingPlanLink = true
+                } label: {
+                    Image(systemName: linked == nil ? "link.badge.plus" : "link")
+                }
+                .buttonStyle(.borderless)
+                .help(linked.map { "已关联到「\($0.title)」" } ?? "关联计划")
+                .accessibilityLabel("\(linked == nil ? "关联计划" : "更改关联计划") \(record.title)")
                 Button(action: edit) { Image(systemName: "pencil") }
                     .buttonStyle(.borderless).accessibilityLabel("编辑记录 \(record.title)")
             }
@@ -843,6 +892,9 @@ private struct ActivityRow: View {
                 }
             }
             .padding(.leading, 16)
+        }
+        .sheet(isPresented: $showingPlanLink) {
+            ActivityPlanLinkForm(manager: manager, record: record)
         }
         .onChange(of: isEditing, initial: true) { _, editing in
             if editing { draft = record.reflection ?? "" }
@@ -894,10 +946,119 @@ private struct CategoryDot: View {
     }
 }
 
+private struct ActivityPlanLinkForm: View {
+    @ObservedObject var manager: TimeManager
+    @Environment(\.dismiss) private var dismiss
+    let record: Activity
+    @State private var query = ""
+    @State private var selection: UUID?
+    @State private var error: String?
+
+    init(manager: TimeManager, record: Activity) {
+        self.manager = manager
+        self.record = record
+        _selection = State(initialValue: record.planID)
+    }
+
+    private var currentPlanID: UUID? {
+        manager.log.records.first(where: { $0.id == record.id })?.planID
+    }
+
+    private var candidates: [WorkPlan] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return manager.plans.filter { plan in
+            search.isEmpty || plan.title.localizedStandardContains(search) ||
+                manager.categoryName(plan.category).localizedStandardContains(search)
+        }.sorted { first, second in
+            let firstMatch = first.title.localizedCaseInsensitiveCompare(record.title) == .orderedSame
+            let secondMatch = second.title.localizedCaseInsensitiveCompare(record.title) == .orderedSame
+            if firstMatch != secondMatch { return firstMatch }
+            let firstDistance = distance(to: first)
+            let secondDistance = distance(to: second)
+            if firstDistance != secondDistance { return firstDistance < secondDistance }
+            return first.start > second.start
+        }
+    }
+
+    var body: some View {
+        let plans = candidates
+        VStack(alignment: .leading, spacing: 12) {
+            Text("关联计划").font(.title3.weight(.semibold))
+            Text(record.title).font(.headline)
+            Text("\(calendarDate(record.start, format: "yyyy-MM-dd HH:mm")) · \(durationText(record.elapsed))")
+                .foregroundStyle(.secondary)
+            TextField("搜索计划名称或分类", text: $query).textFieldStyle(.roundedBorder)
+            if plans.isEmpty {
+                Text(manager.plans.isEmpty ? "还没有已保存的计划。" : "没有符合搜索条件的计划。")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 210, alignment: .center)
+            } else {
+                List(plans, selection: $selection) { plan in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(plan.title).font(.callout.weight(.medium))
+                            if plan.id == currentPlanID {
+                                Text("已关联").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("\(calendarDate(plan.start, format: "yyyy-MM-dd HH:mm")) · \(manager.categoryName(plan.category))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 3)
+                    .tag(plan.id)
+                }
+                .frame(height: 245)
+                .accessibilityLabel("可关联的计划")
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red)
+            }
+            HStack {
+                if currentPlanID != nil {
+                    Button("解除关联") { save(nil) }
+                }
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(currentPlanID == nil ? "关联" : "更改关联") {
+                    if let selection { save(selection) }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(selection == currentPlanID || !plans.contains(where: { $0.id == selection }))
+            }
+        }
+        .padding(20)
+        .frame(width: 490)
+    }
+
+    private func distance(to plan: WorkPlan) -> TimeInterval {
+        max(plan.start.timeIntervalSince(record.end), record.start.timeIntervalSince(plan.end), 0)
+    }
+
+    private func save(_ planID: UUID?) {
+        if manager.setRecordPlan(record.id, planID: planID) {
+            dismiss()
+        } else {
+            error = manager.problem
+            manager.problem = nil
+        }
+    }
+}
+
 private struct ReviewView: View {
+    private enum CategoryScope: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case work = "工作"
+        case rest = "休息"
+        case custom = "自定义"
+
+        var id: Self { self }
+    }
+
     @ObservedObject var manager: TimeManager
     let edit: (Activity) -> Void
     @AppStorage("reviewCategorySelection") private var categorySelection = Data()
+    @AppStorage("reviewCategoryScope") private var storedCategoryScope = ""
     @State private var period = ReviewPeriod.day
     @State private var date = Date.now
     @AppStorage("reviewOnlyWithNotes") private var notesOnly = false
@@ -905,10 +1066,23 @@ private struct ReviewView: View {
     @State private var showingCategories = false
     @State private var editingReflection: UUID?
 
-    private var includedCategories: Set<ActivityCategory>? {
+    private var customCategories: Set<ActivityCategory>? {
         guard !categorySelection.isEmpty,
               let selection = try? JSONDecoder().decode([ActivityCategory].self, from: categorySelection) else { return nil }
         return Set(selection)
+    }
+
+    private var categoryScope: CategoryScope {
+        CategoryScope(rawValue: storedCategoryScope) ?? (customCategories == nil ? .all : .custom)
+    }
+
+    private var includedCategories: Set<ActivityCategory>? {
+        switch categoryScope {
+        case .all: return nil
+        case .work: return manager.reviewCategories(in: .work)
+        case .rest: return manager.reviewCategories(in: .rest)
+        case .custom: return customCategories
+        }
     }
 
     private var filter: ReviewFilter { ReviewFilter(categories: includedCategories, notesOnly: notesOnly) }
@@ -934,7 +1108,7 @@ private struct ReviewView: View {
                 planComparison(plans, unplanned: unplanned, detail: detail, singleDay: singleDay)
             }
             if detail.records.isEmpty {
-                Text("当前范围内没有符合条件的计时记录")
+                Text(emptyMessage)
                     .font(.headline).padding(18).cardBackground()
             } else {
                 timeline(detail, unplanned: Set(unplanned.map(\.id)), singleDay: singleDay)
@@ -942,16 +1116,32 @@ private struct ReviewView: View {
         }
         .onChange(of: period) { _, _ in trendSelection = nil }
         .onChange(of: date) { _, _ in trendSelection = nil }
-        .onChange(of: categorySelection) { _, _ in
+        .onChange(of: categoryScope) { _, _ in
+            if let selection = trendSelection {
+                trendSelection = TrendSelection(date: selection.date, category: nil)
+            }
+        }
+        .onChange(of: includedCategories) { _, categories in
             if let selection = trendSelection, let category = selection.category,
-               includedCategories?.contains(category) == false {
+               categories?.contains(category) == false {
                 trendSelection = TrendSelection(date: selection.date, category: nil)
             }
         }
     }
 
     private var detailFilter: ReviewFilter {
-        ReviewFilter(categories: trendSelection?.category.map { [$0] } ?? includedCategories, notesOnly: notesOnly)
+        let categories = includedCategories
+        if let category = trendSelection?.category, categories?.contains(category) ?? true {
+            return ReviewFilter(categories: [category], notesOnly: notesOnly)
+        }
+        return ReviewFilter(categories: categories, notesOnly: notesOnly)
+    }
+
+    private var emptyMessage: String {
+        if includedCategories?.isEmpty == true, categoryScope == .work || categoryScope == .rest {
+            return "「\(categoryScope.rawValue)」还没有分类，可在「今日 → 管理分类」里设置。"
+        }
+        return "当前范围内没有符合条件的计时记录"
     }
 
     private var toolbar: some View {
@@ -1016,60 +1206,74 @@ private struct ReviewView: View {
     }
 
     private var categoryFilter: some View {
-        HStack(spacing: 10) {
-            let included = includedCategories
-            Button(included.map { "已选 \($0.count) 个类别" } ?? "全部类别",
-                   systemImage: "line.3.horizontal.decrease.circle") { showingCategories.toggle() }
-                .accessibilityLabel("筛选复盘类别")
-                .accessibilityValue(included.map { "已选 \($0.count) 个类别" } ?? "全部类别")
-                .popover(isPresented: $showingCategories, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 11) {
-                        HStack {
-                            Text("呈现哪些类别").font(.headline)
-                            Spacer()
-                            Button("全选") { categorySelection = Data() }.buttonStyle(.borderless)
-                            Button("清空") { storeCategories([]) }.buttonStyle(.borderless)
-                        }
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(manager.allCategories) { category in
-                                    Toggle(isOn: Binding(
-                                        get: { includedCategories?.contains(category) ?? true },
-                                        set: { setCategory(category, included: $0) }
-                                    )) {
-                                        HStack(spacing: 7) {
-                                            CategoryDot(category: category)
-                                            Text(manager.categoryName(category))
-                                            if !manager.isCategoryActive(category) {
-                                                Text("已停用").font(.caption).foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 260)
-                        HStack {
-                            Spacer()
-                            Button("完成") { showingCategories = false }.keyboardShortcut(.defaultAction)
-                        }
-                    }
-                    .padding(15).frame(width: 278)
-                }
+        HStack(spacing: 12) {
+            Picker("复盘分类范围", selection: Binding(
+                get: { categoryScope },
+                set: { storedCategoryScope = $0.rawValue }
+            )) {
+                ForEach(CategoryScope.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 242)
+            if categoryScope == .custom {
+                customCategoryPicker
+            }
             Toggle("仅看有心得", isOn: $notesOnly)
                 .toggleStyle(.checkbox)
                 .fixedSize()
-            if let included, !included.isEmpty {
-                Text(included.map(manager.categoryName).sorted().joined(separator: "、"))
+            if let included = includedCategories, !included.isEmpty {
+                let names = included.map(manager.categoryName).sorted().joined(separator: "、")
+                Text(names)
                     .font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                    .help(names)
             }
             Spacer(minLength: 0)
         }
     }
 
+    private var customCategoryPicker: some View {
+        Button(customCategories.map { "已选 \($0.count) 个类别" } ?? "选择类别",
+               systemImage: "line.3.horizontal.decrease.circle") { showingCategories.toggle() }
+            .accessibilityLabel("筛选复盘类别")
+            .accessibilityValue(customCategories.map { "已选 \($0.count) 个类别" } ?? "全部类别")
+            .popover(isPresented: $showingCategories, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack {
+                        Text("呈现哪些类别").font(.headline)
+                        Spacer()
+                        Button("全选") { categorySelection = Data() }.buttonStyle(.borderless)
+                        Button("清空") { storeCategories([]) }.buttonStyle(.borderless)
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(manager.allCategories) { category in
+                                Toggle(isOn: Binding(
+                                    get: { customCategories?.contains(category) ?? true },
+                                    set: { setCategory(category, included: $0) }
+                                )) {
+                                    HStack(spacing: 7) {
+                                        CategoryDot(category: category)
+                                        Text(manager.categoryName(category))
+                                        if !manager.isCategoryActive(category) {
+                                            Text("已停用").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 260)
+                    HStack {
+                        Spacer()
+                        Button("完成") { showingCategories = false }.keyboardShortcut(.defaultAction)
+                    }
+                }
+                .padding(15).frame(width: 278)
+            }
+    }
+
     private func setCategory(_ category: ActivityCategory, included: Bool) {
-        var selection = includedCategories ?? Set(manager.allCategories)
+        var selection = customCategories ?? Set(manager.allCategories)
         if included { selection.insert(category) } else { selection.remove(category) }
         storeCategories(selection)
     }
@@ -1092,7 +1296,8 @@ private struct ReviewView: View {
                     HStack(spacing: 7) {
                         CategoryDot(category: item.plan.category)
                         Text(item.plan.title).font(.subheadline.weight(.medium))
-                        Text("\(calendarDate(item.window.start, format: format))–\(calendarDate(item.window.end, format: format))")
+                        let endFormat = localCalendar.isDate(item.window.start, inSameDayAs: item.window.end) ? format : "yyyy-MM-dd HH:mm"
+                        Text("\(calendarDate(item.window.start, format: format))–\(calendarDate(item.window.end, format: endFormat))")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     HStack(alignment: .top, spacing: 20) {
@@ -1102,7 +1307,8 @@ private struct ReviewView: View {
                     }
                     .padding(.vertical, 5)
                     ForEach(item.linked) { entry in
-                        Text("按此计划启动　\(entry.record.title) · \(durationText(entry.seconds))")
+                        let time = entry.timeLabel(for: item.plan, includeDate: !singleDay)
+                        Text("\(entry.timing.rawValue) · \(time)　\(entry.record.title) · \(durationText(entry.span.seconds))")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(item.other) { entry in

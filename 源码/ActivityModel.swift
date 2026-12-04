@@ -320,12 +320,33 @@ struct PendingReview: Codable, Hashable {
     var directoryPath: String?
 }
 
+enum ReviewCategoryGroup: String, CaseIterable, Codable, Identifiable {
+    case work = "工作"
+    case rest = "休息"
+    case ungrouped = "未分组"
+
+    var id: Self { self }
+
+    static func defaultGroup(for category: ActivityCategory) -> Self {
+        switch category {
+        case .research, .writing, .meeting, .learning, .admin: return .work
+        case .life, .rest: return .rest
+        default: return .ungrouped
+        }
+    }
+}
+
 struct CategorySettings: Codable {
     var names: [String: String] = [:]
     var inactive: Set<ActivityCategory> = []
+    var reviewGroups: [String: ReviewCategoryGroup]?
 
     func name(for category: ActivityCategory) -> String {
         names[category.rawValue] ?? category.name
+    }
+
+    func reviewGroup(for category: ActivityCategory) -> ReviewCategoryGroup {
+        reviewGroups?[category.rawValue] ?? ReviewCategoryGroup.defaultGroup(for: category)
     }
 }
 
@@ -449,13 +470,35 @@ struct ReviewPlanComparison: Identifiable {
         var id: UUID { record.id }
     }
 
+    struct Execution: Identifiable {
+        enum Timing: String {
+            case before = "提前执行"
+            case during = "计划内执行"
+            case after = "计划后补做"
+        }
+
+        let record: Activity
+        let span: FocusSpan
+        let timing: Timing
+
+        var id: String { "\(record.id.uuidString)-\(span.start.timeIntervalSinceReferenceDate)" }
+
+        func timeLabel(for plan: WorkPlan, includeDate: Bool) -> String {
+            let calendar = localCalendar
+            let sameDay = calendar.isDate(span.start, inSameDayAs: plan.start)
+            let start = calendarDate(span.start, format: includeDate || !sameDay ? "yyyy-MM-dd HH:mm" : "HH:mm")
+            let end = calendarDate(span.end, format: calendar.isDate(span.start, inSameDayAs: span.end) ? "HH:mm" : "yyyy-MM-dd HH:mm")
+            return "\(start)–\(end)"
+        }
+    }
+
     let plan: WorkPlan
     let window: DateInterval
-    let linked: [Entry]
+    let linked: [Execution]
     let other: [Entry]
 
     var id: UUID { plan.id }
-    var actual: TimeInterval { linked.reduce(0) { $0 + $1.seconds } }
+    var actual: TimeInterval { linked.reduce(0) { $0 + $1.span.seconds } }
     var difference: String {
         let delta = actual - window.duration
         if linked.isEmpty { return "暂无关联计时" }
@@ -468,6 +511,7 @@ struct ReviewSummary {
     let interval: DateInterval
     let records: [Activity]
     let categories: [CategoryDuration]
+    private let sourceRecords: [Activity]
     private let spansByRecord: [UUID: [FocusSpan]]
     private let filter: ReviewFilter
 
@@ -475,6 +519,7 @@ struct ReviewSummary {
         let window = period.interval(at: date)
         interval = window
         self.filter = filter
+        sourceRecords = records
         let ordered = records.filter { $0.duration(in: window) > 0 }
             .sorted {
                 if $0.start != $1.start { return $0.start < $1.start }
@@ -482,16 +527,23 @@ struct ReviewSummary {
             }
         let included = ordered.filter(filter.includes)
         self.records = included
-        let visibleIDs = Set(included.map(\.id))
-        // Allocate overlaps before applying filters or splitting the period by day.
-        var coveredUntil = window.start
-        let slices = ordered.flatMap { record in
+        let credited = Self.creditedSpans(in: window, records: ordered, filter: filter)
+        spansByRecord = credited
+        categories = Self.breakdown(included, spans: credited, in: window)
+    }
+
+    private static func creditedSpans(in window: DateInterval, records: [Activity],
+                                      filter: ReviewFilter) -> [UUID: [FocusSpan]] {
+        // Allocate overlaps before filtering by category or splitting time by day.
+        let slices = records.flatMap { record in
             record.spans.map { (span: $0, record: record) }
         }.sorted {
             if $0.span.start != $1.span.start { return $0.span.start < $1.span.start }
             if $0.record.start != $1.record.start { return $0.record.start < $1.record.start }
             return $0.record.id.uuidString < $1.record.id.uuidString
         }
+        let visibleIDs = Set(records.filter(filter.includes).map(\.id))
+        var coveredUntil = window.start
         var credited: [UUID: [FocusSpan]] = [:]
         for slice in slices {
             let start = max(slice.span.start, coveredUntil)
@@ -502,8 +554,7 @@ struct ReviewSummary {
                 credited[slice.record.id, default: []].append(FocusSpan(start: start, end: end))
             }
         }
-        spansByRecord = credited
-        categories = Self.breakdown(included, spans: credited, in: window)
+        return credited
     }
 
     var total: TimeInterval { categories.reduce(0) { $0 + $1.seconds } }
@@ -526,22 +577,56 @@ struct ReviewSummary {
     }
 
     func comparisons(with plans: [WorkPlan]) -> [ReviewPlanComparison] {
-        plans.sorted { $0.start < $1.start }.compactMap { plan in
-            guard filter.categories?.contains(plan.category) ?? true,
-                  let span = FocusSpan(start: plan.start, end: plan.end).clipped(to: interval) else { return nil }
-            let window = DateInterval(start: span.start, end: span.end)
-            var linked: [ReviewPlanComparison.Entry] = []
-            var other: [ReviewPlanComparison.Entry] = []
-            for record in records {
-                if record.planID == plan.id {
-                    linked.append(.init(record: record, seconds: duration(for: record)))
-                } else {
-                    let seconds = Self.duration(of: spansByRecord[record.id], in: window)
-                    if seconds > 0 { other.append(.init(record: record, seconds: seconds)) }
+        let scheduled = plans.filter {
+            (filter.categories?.contains($0.category) ?? true) &&
+                $0.start >= interval.start && $0.start < interval.end && $0.end > $0.start
+        }.sorted { $0.start < $1.start }
+        guard !scheduled.isEmpty else { return [] }
+        let planIDs = Set(scheduled.map(\.id))
+        let linked = sourceRecords.filter { record in
+            record.planID.map(planIDs.contains) == true && filter.includes(record)
+        }
+        let linkedByPlan = Dictionary(grouping: linked, by: \.planID)
+
+        // The comparison belongs to the plan's start date. Timeline totals stay in the review interval.
+        let comparisonRange = DateInterval(
+            start: min(interval.start, linked.map(\.start).min() ?? interval.start),
+            end: max(interval.end, linked.map(\.end).max() ?? interval.end, scheduled.map(\.end).max() ?? interval.end)
+        )
+        let comparisonRecords = comparisonRange == interval ? records : sourceRecords.filter {
+            $0.start < comparisonRange.end && $0.end > comparisonRange.start
+        }
+        let credited = comparisonRange == interval ? spansByRecord :
+            Self.creditedSpans(in: comparisonRange, records: comparisonRecords, filter: filter)
+
+        return scheduled.compactMap { plan in
+            let window = DateInterval(start: plan.start, end: plan.end)
+            let executions = linkedByPlan[plan.id, default: []].flatMap { record in
+                credited[record.id, default: []].flatMap {
+                    Self.executions(for: record, span: $0, in: window)
                 }
-            }
-            guard !filter.notesOnly || plan.comparisonNote != nil || !linked.isEmpty || !other.isEmpty else { return nil }
-            return ReviewPlanComparison(plan: plan, window: window, linked: linked, other: other)
+            }.sorted { $0.span.start < $1.span.start }
+            let other = comparisonRecords.compactMap { record -> ReviewPlanComparison.Entry? in
+                guard record.planID != plan.id else { return nil }
+                let seconds = Self.duration(of: credited[record.id], in: window)
+                guard seconds > 0 else { return nil }
+                return .init(record: record, seconds: seconds)
+            }.sorted { $0.record.start < $1.record.start }
+            guard !filter.notesOnly || plan.comparisonNote != nil || !executions.isEmpty || !other.isEmpty else { return nil }
+            return ReviewPlanComparison(plan: plan, window: window, linked: executions, other: other)
+        }
+    }
+
+    private static func executions(for record: Activity, span: FocusSpan,
+                                   in window: DateInterval) -> [ReviewPlanComparison.Execution] {
+        let portions: [(Date, Date, ReviewPlanComparison.Execution.Timing)] = [
+            (span.start, min(span.end, window.start), .before),
+            (max(span.start, window.start), min(span.end, window.end), .during),
+            (max(span.start, window.end), span.end, .after),
+        ]
+        return portions.compactMap { start, end, timing in
+            guard end > start else { return nil }
+            return .init(record: record, span: FocusSpan(start: start, end: end), timing: timing)
         }
     }
 
@@ -604,12 +689,12 @@ enum ReviewWriter {
         directory.appendingPathComponent("\(period.label(at: date)) \(period.rawValue)复盘.md")
     }
 
-    static func affectedReports(by records: [Activity], directory: URL) -> [URL: PendingReview] {
+    static func affectedReports(by spans: [FocusSpan], directory: URL) -> [URL: PendingReview] {
         var reports: [URL: PendingReview] = [:]
-        for record in records {
+        for span in spans where span.end > span.start {
             for period in ReviewPeriod.allCases {
-                var window = period.interval(at: record.start)
-                while window.start < record.end, window.duration > 0 {
+                var window = period.interval(at: span.start)
+                while window.start < span.end, window.duration > 0 {
                     reports[url(for: period, date: window.start, directory: directory)] = PendingReview(period: period, date: window.start)
                     window = period.interval(at: window.end)
                 }
@@ -715,11 +800,13 @@ enum ReviewWriter {
             lines += ["", "### 计划与实际", ""]
             for item in comparisons {
                 let start = calendarDate(item.window.start, format: format)
-                let end = calendarDate(item.window.end, format: format)
+                let endFormat = localCalendar.isDate(item.window.start, inSameDayAs: item.window.end) ? format : "yyyy-MM-dd HH:mm"
+                let end = calendarDate(item.window.end, format: endFormat)
                 let difference = notesOnly ? "" : " · \(item.difference)"
                 lines.append("- \(start) 至 \(end)　\(plain(categorySettings.name(for: item.plan.category)))　\(plain(item.plan.title)) · 计划 \(durationText(item.window.duration)) · \(actualLabel) \(durationText(item.actual))\(difference)")
                 for entry in item.linked {
-                    lines.append("  - 按此计划启动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
+                    let time = entry.timeLabel(for: item.plan, includeDate: period != .day)
+                    lines.append("  - \(entry.timing.rawValue)　\(time)　\(plain(entry.record.title))　\(durationText(entry.span.seconds))")
                 }
                 for entry in item.other {
                     lines.append("  - 时段内的其他活动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
