@@ -518,16 +518,16 @@ private struct MainView: View {
         let today = Date.now
         let items = manager.cyclePlanItems(for: .day, date: today)
         let durations = items.isEmpty ? [:] : ReviewSummary(period: .day, date: today, records: manager.log.records)
-            .cycleDurations(with: manager.plans)
+            .cycleRounds(with: manager.plans, items: items)
         return VStack(alignment: .leading, spacing: 18) {
             timerCard
-            CyclePlanCard(manager: manager, cycle: .day, date: today, items: items, actuals: durations) {
+            CyclePlanCard(manager: manager, cycle: .day, date: today, items: items, roundsByItem: durations, open: {
                 planDay = today
                 planningPeriod = .day
                 planningQueuePage = nil
                 planningQueueOverride = true
                 screen = .planning
-            }
+            })
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 18) {
                     planCard
@@ -570,19 +570,27 @@ private struct MainView: View {
                 HStack(spacing: 9) {
                     Text("\(calendarDate(plan.start, format: "HH:mm"))–\(calendarDate(plan.end, format: "HH:mm"))")
                         .monospacedDigit().foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(plan.title)
-                        if let notes = plan.notes {
-                            Text(notes).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Button { manager.startPlan(plan) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(plan.title)
+                                if let topic = plan.topic {
+                                    Text(topic).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let notes = plan.notes {
+                                    Text(notes).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "play.circle.fill").foregroundStyle(Color.accentColor)
                         }
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
+                    .buttonStyle(.plain).disabled(!canStart)
+                        .accessibilityLabel("开始计时 \(plan.title)\(plan.topic.map { " · \($0)" } ?? "")")
+                        .help("开始计时并关联此计划")
                     Button { editingPlan = plan } label: { Image(systemName: "pencil") }
                         .accessibilityLabel("编辑计划 \(plan.title)").buttonStyle(.borderless)
-                    Button {
-                        manager.startPlan(plan)
-                    } label: { Image(systemName: "play.circle.fill") }
-                    .accessibilityLabel("开始计时 \(plan.title)").buttonStyle(.borderless).disabled(!canStart)
                     ScheduleDeleteButton(label: "删除计划 \(plan.title)") { pendingDeletion = .plan(plan) }
                 }
             }
@@ -952,6 +960,106 @@ private struct InTimeWindowBrand: View {
     }
 }
 
+struct TaskTitleField: View {
+    var label = "工作内容"
+    @Binding var title: String
+    let history: [String]
+    var focusOnAppear = false
+    var historyLabel = "使用历史名称"
+    let submit: () -> Void
+    @FocusState private var focused: Bool
+    @State private var cursor: Int?
+    @State private var selectedTitle: String?
+
+    var body: some View {
+        let suggestions = focused && title != selectedTitle ? TaskTitle.suggestions(for: title, titles: history) : []
+        VStack(alignment: .leading, spacing: 3) {
+            TextField(label, text: $title)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .onKeyPress(.downArrow) {
+                    guard !suggestions.isEmpty else { return .ignored }
+                    cursor = min((cursor ?? -1) + 1, suggestions.count - 1)
+                    return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    guard let cursor else { return .ignored }
+                    self.cursor = cursor > 0 ? cursor - 1 : nil
+                    return .handled
+                }
+                .onKeyPress(.escape) {
+                    guard !suggestions.isEmpty else { return .ignored }
+                    selectedTitle = title
+                    cursor = nil
+                    return .handled
+                }
+                .onKeyPress(.return) {
+                    guard let cursor, suggestions.indices.contains(cursor) else { return .ignored }
+                    apply(suggestions[cursor])
+                    return .handled
+                }
+                .onSubmit {
+                    if let cursor, suggestions.indices.contains(cursor) {
+                        apply(suggestions[cursor])
+                    } else {
+                        submit()
+                    }
+                }
+                .onChange(of: title) { _, value in
+                    cursor = nil
+                    if selectedTitle != value { selectedTitle = nil }
+                }
+                .onChange(of: focused) { _, value in
+                    if !value { cursor = nil }
+                }
+                .onAppear {
+                    selectedTitle = title
+                    if focusOnAppear { focused = true }
+                }
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(suggestions.enumerated()), id: \.element) { index, suggestion in
+                        Button { apply(suggestion) } label: {
+                            Label(suggestion, systemImage: "clock.arrow.circlepath")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(cursor == index ? Color.accentColor.opacity(0.14) : Color.clear,
+                                            in: .rect(cornerRadius: 4))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .accessibilityLabel("\(historyLabel) \(suggestion)")
+                        .help(suggestion)
+                    }
+                }
+                .font(.callout)
+                .padding(3)
+                .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 6))
+            }
+        }
+    }
+
+    private func apply(_ suggestion: String) {
+        selectedTitle = suggestion
+        title = suggestion
+        cursor = nil
+    }
+}
+
+struct PlanTopicField: View {
+    @Binding var topic: String?
+    let history: [String]
+    let submit: () -> Void
+
+    var body: some View {
+        TaskTitleField(label: "本次主题（选填）",
+                       title: Binding(get: { topic ?? "" }, set: { topic = $0 }),
+                       history: history, historyLabel: "使用历史主题", submit: submit)
+    }
+}
+
 private struct FocusCard: View {
     @ObservedObject var manager: TimeManager
     @Binding var title: String
@@ -962,6 +1070,7 @@ private struct FocusCard: View {
     @Environment(\.inTimeTheme) private var theme
     @State private var cancellingStart: Date?
     @State private var writingReflectionFor: Date?
+    @State private var topic: String?
 
     private var idle: Bool { manager.active == nil && manager.focusBreak == nil }
     private var isRest: Bool { manager.focusBreak != nil }
@@ -1007,12 +1116,18 @@ private struct FocusCard: View {
                         Text("正计时").tag(false)
                     }
                     .labelsHidden().pickerStyle(.segmented)
-                    HStack(spacing: 8) {
-                        TextField("工作内容", text: $title).textFieldStyle(.roundedBorder)
-                            .onSubmit { begin() }
+                    HStack(alignment: .top, spacing: 8) {
+                        TaskTitleField(title: $title, history: manager.taskTitleHistory, submit: begin)
                         Picker("分类", selection: $manager.selectedCategory) {
                             ForEach(manager.categories) { Text(manager.categoryName($0)).tag($0) }
                         }.labelsHidden().frame(maxWidth: 125)
+                    }
+                    let topics = manager.plannedTopics(for: title)
+                    if !topics.isEmpty {
+                        Picker("本次主题", selection: $topic) {
+                            Text(topics.count > 1 ? "主题待确认" : "跟随计划").tag(nil as String?)
+                            ForEach(topics, id: \.self) { Text($0).tag(Optional($0)) }
+                        }
                     }
                     if let preset = manager.selectedPreset {
                         Picker("专注时长（分钟）", selection: Binding(
@@ -1038,6 +1153,16 @@ private struct FocusCard: View {
                         Text(active.title).font(.title3.weight(.medium)).lineLimit(2)
                     }
                     Text(manager.categoryName(active.category)).foregroundStyle(muted)
+                    if let topic = active.topic {
+                        Text("本次主题 · \(topic)").foregroundStyle(muted)
+                    } else if active.linkedTaskTitle != nil {
+                        Text("主题待确认").font(.caption).foregroundStyle(muted)
+                    }
+                    if let linked = manager.linkedPlanTitle(planID: active.planID, cycleItemID: active.cycleItemID,
+                                                            taskTitle: active.linkedTaskTitle) {
+                        Label("已关联「\(linked)」", systemImage: "link")
+                            .font(.caption).foregroundStyle(muted).lineLimit(1)
+                    }
                 } else {
                     Text("休息 \(manager.focusBreak?.minutes ?? 0) 分钟").font(.title3.weight(.medium))
                 }
@@ -1056,7 +1181,7 @@ private struct FocusCard: View {
                     } else if let active = manager.active {
                         Button("结束并记录") { manager.finish() }
                         if writingReflectionFor != active.start {
-                            Button("执行心得", systemImage: "square.and.pencil") {
+                            Button("执行内容与心得", systemImage: "square.and.pencil") {
                                 writingReflectionFor = active.start
                             }
                             .buttonStyle(.borderless)
@@ -1083,6 +1208,7 @@ private struct FocusCard: View {
         .foregroundStyle(ink)
         .background(paper, in: RoundedRectangle(cornerRadius: 18))
         .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(border).allowsHitTesting(false) }
+        .onChange(of: TaskTitle.key(title)) { _, _ in topic = nil }
         .alert("取消本次计时？", isPresented: Binding(
             get: { cancellingStart != nil }, set: { if !$0 { cancellingStart = nil } }
         ), presenting: cancellingStart) { start in
@@ -1130,7 +1256,7 @@ private struct FocusCard: View {
     }
 
     private func begin() {
-        manager.start(manager.selectedCategory, title: title, preset: manager.selectedPreset)
+        manager.start(manager.selectedCategory, title: title, preset: manager.selectedPreset, topic: topic)
         if manager.active != nil { title = "" }
     }
 }
@@ -1143,15 +1269,21 @@ private struct FocusReflectionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("执行心得").font(.caption.weight(.semibold))
+                Text("实际执行内容").font(.caption.weight(.semibold))
                 Spacer()
                 Button("完成") {
                     if manager.saveFocusReflection() { close() }
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("完成执行心得")
+                .accessibilityLabel("保存执行内容与心得")
             }
-            NoteTextArea(initialText: manager.focusReflectionText, label: "执行心得内容") { text in
+            NoteTextArea(initialText: manager.focusExecutionText, label: "实际执行内容") { text in
+                manager.updateFocusExecutionDraft(text, startedAt: startedAt)
+            }
+            .frame(height: 70)
+            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+            Text("执行心得").font(.caption.weight(.semibold))
+            NoteTextArea(initialText: manager.focusReflectionText, label: "执行心得内容", focusesOnAppear: false) { text in
                 manager.updateFocusReflectionDraft(text, startedAt: startedAt)
             }
             .frame(height: 90)
@@ -1230,13 +1362,17 @@ private struct ActivityRow: View {
     var body: some View {
         let start = calendarDate(max(record.start, interval.start), format: "HH:mm")
         let end = calendarDate(min(record.end, interval.end), format: "HH:mm")
-        let linked = record.planID.flatMap { id in manager.log.plans?.first { $0.id == id } }
+        let linked = manager.linkedPlanTitle(planID: record.planID, cycleItemID: record.cycleItemID,
+                                             taskTitle: record.linkedTaskTitle)
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 CategoryDot(category: record.category)
                 Text("\(start)–\(end)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(record.title)
+                    if let topic = record.topic {
+                        Text(topic).font(.caption).foregroundStyle(.secondary)
+                    }
                     Text(manager.categoryName(record.category) + (showsUnplanned ? " · 未关联计划" : ""))
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -1249,11 +1385,15 @@ private struct ActivityRow: View {
                     Image(systemName: linked == nil ? "link.badge.plus" : "link")
                 }
                 .buttonStyle(.borderless)
-                .help(linked.map { "已关联到「\($0.title)」" } ?? "关联计划")
+                .help(linked.map { "已关联到「\($0)」" } ?? "关联计划")
                 .accessibilityLabel("\(linked == nil ? "关联计划" : "更改关联计划") \(record.title)")
                 Button(action: edit) { Image(systemName: "pencil") }
                     .buttonStyle(.borderless).accessibilityLabel("编辑记录 \(record.title)")
                 ScheduleDeleteButton(label: "删除执行记录 \(record.title)", delete: delete)
+            }
+            if let content = record.executionContent {
+                ReviewRoundNote(label: "实际执行内容", content: content)
+                    .padding(.leading, 16)
             }
             Group {
                 if isEditing { reflectionEditor }
@@ -1337,10 +1477,15 @@ private struct ActivityPlanLinkForm: View {
         manager.log.records.first(where: { $0.id == record.id })?.planID
     }
 
+    private var hasLink: Bool {
+        guard let record = manager.log.records.first(where: { $0.id == record.id }) else { return false }
+        return record.planID != nil || record.cycleItemID != nil || record.linkedTaskTitle != nil
+    }
+
     private var candidates: [WorkPlan] {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return manager.plans.filter { plan in
-            search.isEmpty || plan.title.localizedStandardContains(search) ||
+            search.isEmpty || plan.title.localizedStandardContains(search) || plan.topic?.localizedStandardContains(search) == true ||
                 manager.categoryName(plan.category).localizedStandardContains(search)
         }.sorted { first, second in
             let firstMatch = first.title.localizedCaseInsensitiveCompare(record.title) == .orderedSame
@@ -1360,7 +1505,7 @@ private struct ActivityPlanLinkForm: View {
             Text(record.title).font(.headline)
             Text("\(calendarDate(record.start, format: "yyyy-MM-dd HH:mm")) · \(durationText(record.elapsed))")
                 .foregroundStyle(.secondary)
-            TextField("搜索计划名称或分类", text: $query).textFieldStyle(.roundedBorder)
+            TextField("搜索计划名称、主题或分类", text: $query).textFieldStyle(.roundedBorder)
             if plans.isEmpty {
                 Text(manager.plans.isEmpty ? "还没有已保存的计划。" : "没有符合搜索条件的计划。")
                     .foregroundStyle(.secondary)
@@ -1374,6 +1519,7 @@ private struct ActivityPlanLinkForm: View {
                                 Text("已关联").font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        if let topic = plan.topic { Text(topic).font(.caption).foregroundStyle(.secondary) }
                         Text("\(calendarDate(plan.start, format: "yyyy-MM-dd HH:mm")) · \(manager.categoryName(plan.category))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -1387,12 +1533,12 @@ private struct ActivityPlanLinkForm: View {
                 Text(error).font(.callout).foregroundStyle(.red)
             }
             HStack {
-                if currentPlanID != nil {
+                if hasLink {
                     Button("解除关联") { save(nil) }
                 }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(currentPlanID == nil ? "关联" : "更改关联") {
+                Button(hasLink ? "更改关联" : "关联") {
                     if let selection { save(selection) }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1482,11 +1628,13 @@ private struct ReviewView: View {
             ReviewSummary(period: .day, date: $0.date, records: records, filter: detailFilter)
         } ?? summary
         let plans = detail.comparisons(with: manager.plans)
-        let unplanned = detail.unplannedRecords(in: manager.plans)
         let singleDay = period == .day || trendSelection != nil
         let cycle = PlanCycle(period)
         let cycleItems = manager.cyclePlanItems(for: cycle, date: date)
             .filter { includedCategories?.contains($0.category) ?? true }
+        let detailItems = trendSelection.map { manager.cyclePlanItems(for: .day, date: $0.date) } ?? cycleItems
+        let unplanned = detail.unplannedRecords(in: manager.plans, cycleItems: detailItems)
+        let comparedIDs = Set(plans.flatMap(\.rounds).map(\.id))
         let hasDistribution = !summary.records.isEmpty
         let hasTrend = period != .day
         let hasCycle = !cycleItems.isEmpty
@@ -1515,7 +1663,8 @@ private struct ReviewView: View {
                         if hasTrend { trend(summary).id(Section.trend) }
                         if hasCycle {
                             CyclePlanCard(manager: manager, cycle: cycle, date: date, items: cycleItems,
-                                          actuals: summary.cycleDurations(with: manager.plans))
+                                          roundsByItem: summary.cycleRounds(with: manager.plans, items: cycleItems),
+                                          comparedIDs: comparedIDs, editRound: edit)
                                 .id(Section.plan)
                         }
                         PeriodSummaryCard(manager: manager, period: period, date: date)
@@ -1750,47 +1899,76 @@ private struct ReviewView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("计划与实际").font(.headline)
             ForEach(plans) { item in
-                let format = singleDay ? "HH:mm" : "M-d HH:mm"
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 7) {
-                        CategoryDot(category: item.plan.category)
-                        Text(item.plan.title).font(.subheadline.weight(.medium))
-                        let endFormat = localCalendar.isDate(item.window.start, inSameDayAs: item.window.end) ? format : "yyyy-MM-dd HH:mm"
-                        Text("\(calendarDate(item.window.start, format: format))–\(calendarDate(item.window.end, format: endFormat))")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(item.plans) { block in
+                            planComparisonBlock(block, in: item, singleDay: singleDay)
+                        }
+                        let taskRounds = item.rounds(for: nil)
+                        if !taskRounds.isEmpty {
+                            Text("仅关联任务").font(.caption.weight(.medium))
+                            ForEach(taskRounds) { ReviewExecutionRoundRow(round: $0, edit: edit) }
+                        }
+                        ForEach(item.other) { entry in
+                            Text("时段内的其他活动　\(entry.record.title) · \(durationText(entry.seconds))")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                     }
-                    if let notes = item.plan.notes {
-                        Text("计划备注").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                        Text(notes).font(.callout).textSelection(.enabled)
+                    .padding(.vertical, 8)
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 7) {
+                            CategoryDot(category: item.plan.category)
+                            Text(item.plan.title).font(.subheadline.weight(.medium))
+                            Text("\(item.plans.count) 个规划时段 · \(item.rounds.count) 轮")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        HStack(alignment: .top, spacing: 20) {
+                            planMetric("计划时长", durationText(item.planned))
+                            planMetric(notesOnly ? "有执行心得的实际时长" : "实际时长", durationText(item.actual))
+                            if !notesOnly { planMetric("差异", item.difference) }
+                        }
                     }
-                    HStack(alignment: .top, spacing: 20) {
-                        planMetric("计划时长", durationText(item.window.duration))
-                        planMetric(notesOnly ? "有执行心得的实际时长" : "实际时长", durationText(item.actual))
-                        if !notesOnly { planMetric("差异", item.difference) }
-                    }
-                    .padding(.vertical, 5)
-                    ForEach(item.linked) { entry in
-                        let time = entry.timeLabel(for: item.plan, includeDate: !singleDay)
-                        Text("\(entry.timing.rawValue) · \(time)　\(entry.record.title) · \(durationText(entry.span.seconds))")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(item.other) { entry in
-                        Text("时段内的其他活动　\(entry.record.title) · \(durationText(entry.seconds))")
-                            .foregroundStyle(.secondary)
-                    }
-                    PlanComparisonNote(plan: item.plan) { manager.savePlanComparison($0, for: item.id) }
-                        .padding(.top, 3)
-                    if item.id != plans.last?.id { Divider().padding(.top, 6) }
                 }
+                if item.id != plans.last?.id { Divider() }
             }
             if !unplanned.isEmpty {
                 if !plans.isEmpty { Divider() }
                 let total = unplanned.reduce(0) { $0 + detail.duration(for: $1) }
                 Text("未关联计划 · \(unplanned.count) 段 · \(durationText(total))")
                     .font(.callout).foregroundStyle(.secondary)
+                ForEach(TaskTitle.groups(unplanned, by: \.title), id: \.first?.id) { group in
+                    if let first = group.first {
+                        let rounds = group.map { detail.executionRound(for: $0) }
+                        DisclosureGroup {
+                            ForEach(rounds) { ReviewExecutionRoundRow(round: $0, edit: edit) }
+                        } label: {
+                            Text("\(first.title) · \(group.count) 轮 · \(durationText(rounds.reduce(0) { $0 + $1.seconds }))")
+                                .font(.callout)
+                        }
+                    }
+                }
             }
         }
         .padding(16).cardBackground()
+    }
+
+    private func planComparisonBlock(_ block: WorkPlan, in item: ReviewPlanComparison, singleDay: Bool) -> some View {
+        let rounds = item.rounds(for: block.id)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(item.timeLabel(for: block, includeDate: !singleDay)).monospacedDigit()
+                Text(block.topic ?? "未填写主题")
+                Spacer()
+                Text("实际 \(durationText(rounds.reduce(0) { $0 + $1.seconds }))")
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            .font(.caption.weight(.medium))
+            if let notes = block.notes { ReviewRoundNote(label: "计划备注", content: notes) }
+            ForEach(rounds) { ReviewExecutionRoundRow(round: $0, edit: edit) }
+            PlanComparisonNote(plan: block) { manager.savePlanComparison($0, for: block.id) }
+            Divider()
+        }
     }
 
     private func planMetric(_ label: String, _ value: String) -> some View {
@@ -1922,24 +2100,77 @@ private struct ReviewView: View {
     }
 }
 
+private struct ReviewRoundNote: View {
+    let label: String
+    let content: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(content).font(.callout).textSelection(.enabled)
+        }
+    }
+}
+
+private struct ReviewExecutionRoundRow: View {
+    let round: ReviewExecutionRound
+    let edit: (Activity) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("\(round.timeLabel(includeDate: true)) · \(durationText(round.seconds))")
+                    .monospacedDigit()
+                if !round.timings.isEmpty {
+                    Text(round.timings.joined(separator: "、")).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(round.record.executionContent == nil ? "补写执行内容" : "编辑本轮", systemImage: "pencil") {
+                    edit(round.record)
+                }
+                .buttonStyle(.borderless)
+            }
+            .font(.caption)
+            if let topic = round.record.topic {
+                Text("本次主题 · \(topic)").font(.callout)
+            } else if round.record.linkedTaskTitle != nil {
+                Text("主题待确认").font(.caption).foregroundStyle(.secondary)
+            }
+            if let content = round.record.executionContent {
+                ReviewRoundNote(label: "实际执行内容", content: content)
+            }
+            if let reflection = round.record.reflection {
+                ReviewRoundNote(label: "执行心得", content: reflection)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.3), in: .rect(cornerRadius: 6))
+    }
+}
+
 private struct CyclePlanCard: View {
     let manager: TimeManager
     let cycle: PlanCycle
     let date: Date
     let items: [CyclePlanItem]
-    let actuals: [UUID: TimeInterval]
+    let roundsByItem: [UUID: [ReviewExecutionRound]]
+    var comparedIDs: Set<UUID> = []
+    var editRound: ((Activity) -> Void)?
     var open: (() -> Void)?
 
     var body: some View {
         let compact = open != nil
-        let visibleItems = items.prefix(compact ? 4 : items.count)
+        let groups = TaskTitle.groups(items, by: \.title)
+        let visibleItems = groups.prefix(compact ? 4 : groups.count).compactMap(\.first)
+        let grouped = Dictionary(uniqueKeysWithValues: groups.compactMap { group in group.first.map { ($0.id, group) } })
         let schedule = items.isEmpty ? [:] : manager.cyclePlanSchedule
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(compact ? "今天的计划" : cycle.title).font(.headline)
                 Spacer()
                 if let open {
-                    Button(items.count > visibleItems.count ? "查看全部 \(items.count) 项" : "打开日计划",
+                    Button(groups.count > visibleItems.count ? "查看全部 \(groups.count) 项" : "打开日计划",
                            systemImage: "arrow.up.right", action: open)
                         .buttonStyle(.borderless)
                 }
@@ -1948,14 +2179,62 @@ private struct CyclePlanCard: View {
                 Text("今天还没有日计划。").foregroundStyle(.secondary)
             } else {
                 ForEach(visibleItems) { item in
-                    CyclePlanItemDetails(item: item, categoryName: manager.categoryName(item.category),
-                                         blocks: schedule[item.id, default: []], date: date,
-                                         actual: actuals[item.id, default: 0], compact: compact)
+                    let group = grouped[item.id, default: [item]]
+                    let rounds = group.flatMap { roundsByItem[$0.id, default: []] }.sorted { $0.record.start < $1.record.start }
+                    let details = CyclePlanItemDetails(item: displayItem(item, in: group),
+                                                       categoryName: manager.categoryName(item.category),
+                                                       blocks: group.flatMap { schedule[$0.id, default: []] }.sorted { $0.start < $1.start },
+                                                       date: date, actual: rounds.reduce(0) { $0 + $1.seconds },
+                                                       compact: compact)
+                    if compact {
+                        let choices = TaskTitle.groups(group, by: { $0.topic ?? "" }).compactMap(\.first)
+                        if choices.count > 1 {
+                            HStack {
+                                details
+                                Menu("按主题计时", systemImage: "play.circle.fill") {
+                                    ForEach(choices) { choice in
+                                        Button(choice.topic ?? "未填写主题") {
+                                            manager.startCyclePlanItem(choice, equivalentItems: group)
+                                        }
+                                    }
+                                }
+                                .disabled(manager.active != nil || manager.focusBreak != nil)
+                            }
+                        } else {
+                            Button { manager.startCyclePlanItem(item, equivalentItems: group) } label: {
+                                HStack {
+                                    details
+                                    Image(systemName: "play.circle.fill").foregroundStyle(Color.accentColor)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(manager.active != nil || manager.focusBreak != nil)
+                            .accessibilityLabel("开始计时 \(item.title)").help("开始计时并关联此计划")
+                        }
+                    } else {
+                        details
+                        let visibleRounds = rounds.filter { !comparedIDs.contains($0.id) }
+                        if let editRound, !visibleRounds.isEmpty {
+                            DisclosureGroup("执行轮次 · \(visibleRounds.count) 轮") {
+                                ForEach(visibleRounds) { ReviewExecutionRoundRow(round: $0, edit: editRound) }
+                            }
+                        }
+                    }
                     if item.id != visibleItems.last?.id { Divider() }
                 }
             }
         }
         .padding(16).cardBackground()
+    }
+
+    private func displayItem(_ item: CyclePlanItem, in group: [CyclePlanItem]) -> CyclePlanItem {
+        var item = item
+        let notes = group.compactMap(\.notes)
+        item.notes = notes.isEmpty ? nil : notes.joined(separator: "\n")
+        let topics = TaskTitle.groups(group.compactMap(\.topic), by: { $0 }).compactMap(\.first)
+        item.topic = topics.isEmpty ? nil : topics.joined(separator: "、")
+        return item
     }
 }
 
@@ -2462,10 +2741,13 @@ private struct PastRecordForm: View {
     @State private var start: Date
     @State private var end: Date
     @State private var reflection: String
+    @State private var topic: String?
+    @State private var executionContent: String
     @State private var mode = Mode.completed
     @State private var timerMode = TimerMode.countUp
     @State private var focusPreset: FocusPreset
-    @State private var startInput = ""
+    @State private var backdatedStart: Date
+    @State private var previewNow = Date.now
     @State private var saveError: String?
     @State private var confirmingDeletion = false
 
@@ -2480,7 +2762,10 @@ private struct PastRecordForm: View {
         _start = State(initialValue: range.start)
         _end = State(initialValue: range.end)
         _reflection = State(initialValue: record?.reflection ?? "")
+        _topic = State(initialValue: record?.topic)
+        _executionContent = State(initialValue: record?.executionContent ?? "")
         _focusPreset = State(initialValue: manager.selectedPreset ?? .standard)
+        _backdatedStart = State(initialValue: manager.active?.actualStart ?? .now.addingTimeInterval(-300))
     }
 
     private var usesStartOnly: Bool { record == nil && mode == .backdated }
@@ -2491,9 +2776,25 @@ private struct PastRecordForm: View {
     }
     private var canStartTimer: Bool { manager.active == nil && manager.focusBreak == nil }
     private var focusMinutes: Int { focusPreset == .custom ? manager.customFocusMinutes : focusPreset.timing.minutes }
-    private var saveDisabled: Bool {
-        guard usesStartOnly else { return end <= start }
-        return startInput.isEmpty || (adjustsTimer ? currentTimer == nil : !canStartTimer)
+    private var saveDisabled: Bool { !canSave(at: previewNow) }
+
+    private func canSave(at now: Date) -> Bool {
+        guard usesStartOnly else { return end > start }
+        guard backdatedStart <= now, let preview = startPreview(at: now),
+              preview.remaining.map({ $0 > 0 }) ?? true else { return false }
+        return adjustsTimer ? preview.added > 0 : canStartTimer
+    }
+
+    private func startPreview(at now: Date) -> (added: TimeInterval, remaining: TimeInterval?, minutes: Int?)? {
+        if adjustsTimer {
+            guard var session = currentTimer else { return nil }
+            let added = max(0, session.actualStart.timeIntervalSince(backdatedStart))
+            session.extendStart(to: backdatedStart)
+            let remaining = session.focusTiming.map { $0.target - session.timer.elapsed(at: now) }
+            return (added, remaining, session.focusTiming?.minutes)
+        }
+        let added = max(0, now.timeIntervalSince(backdatedStart))
+        return timerMode == .countdown ? (added, Double(focusMinutes * 60) - added, focusMinutes) : (added, nil, nil)
     }
 
     var body: some View {
@@ -2514,7 +2815,12 @@ private struct PastRecordForm: View {
                     Text("这轮计时已经结束或更换。").foregroundStyle(.secondary)
                 }
             } else {
-                TextField("工作内容", text: $title)
+                TaskTitleField(title: $title, history: manager.taskTitleHistory) {
+                    if !saveDisabled { save() }
+                }
+                PlanTopicField(topic: $topic, history: manager.topicHistory(for: title)) {
+                    if !saveDisabled { save() }
+                }
                 Picker("分类", selection: $category) {
                     ForEach(manager.categoriesForEditing(record?.category)) { Text(manager.categoryName($0)).tag($0) }
                 }
@@ -2535,8 +2841,15 @@ private struct PastRecordForm: View {
             }
             if !adjustsTimer {
                 VStack(alignment: .leading, spacing: 6) {
+                    Text("实际执行内容（选填）").font(.subheadline.weight(.medium))
+                    TextEditor(text: $executionContent)
+                        .font(.body).frame(minHeight: 66)
+                        .accessibilityLabel("实际执行内容")
+                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+                }
+                VStack(alignment: .leading, spacing: 6) {
                     Text("执行心得（选填）").font(.subheadline.weight(.medium))
-                    Text("这次完成了什么？哪里卡住了？下一次可以怎么做？")
+                    Text("哪里卡住了？下一次可以怎么做？")
                         .font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $reflection)
                         .font(.body).frame(minHeight: 105)
@@ -2557,12 +2870,22 @@ private struct PastRecordForm: View {
         }
         .padding(20)
         .frame(width: 470)
+        .task(id: usesStartOnly && !adjustsTimer) {
+            guard usesStartOnly, !adjustsTimer else { return }
+            while !Task.isCancelled {
+                previewNow = .now
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        .onChange(of: manager.timerNow) { _, now in
+            if adjustsTimer { previewNow = now }
+        }
         .onChange(of: start) { _, _ in saveError = nil }
         .onChange(of: end) { _, _ in saveError = nil }
         .onChange(of: mode) { _, _ in saveError = nil }
         .onChange(of: timerMode) { _, _ in saveError = nil }
         .onChange(of: focusPreset) { _, _ in saveError = nil }
-        .onChange(of: startInput) { _, _ in saveError = nil }
+        .onChange(of: backdatedStart) { _, _ in saveError = nil }
         .alert("删除执行记录？", isPresented: $confirmingDeletion, presenting: record) { record in
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
@@ -2595,76 +2918,59 @@ private struct PastRecordForm: View {
                     }
                 }
             }
-            TextField("实际开始时间", text: $startInput, prompt: Text("HH:mm 或 YYYY-MM-DD HH:mm"))
+            if !adjustsTimer || currentTimer != nil {
+                BackdatedStartPicker(selection: $backdatedStart, latest: currentTimer?.actualStart ?? .now)
+            }
             HStack(spacing: 8) {
                 ForEach([5, 10, 15], id: \.self) { minutes in
                     Button(adjustsTimer ? "提前 \(minutes) 分钟" : "\(minutes) 分钟前") {
-                        let reference = adjustsTimer ? currentTimer?.actualStart : Date.now
+                        let now = Date.now
+                        let reference = adjustsTimer ? currentTimer?.actualStart : now
                         guard let reference else { return }
-                        let start = reference.addingTimeInterval(Double(-minutes) * 60)
-                        startInput = calendarDate(start, format: "yyyy-MM-dd HH:mm:ss")
-                        saveError = nil
+                        backdatedStart = reference.addingTimeInterval(Double(-minutes) * 60)
+                        previewNow = now
                     }
                 }
             }
             .buttonStyle(.bordered).controlSize(.small)
             .disabled(adjustsTimer && currentTimer == nil)
-            Text("只填时间时按今天计算。")
-                .font(.caption).foregroundStyle(.secondary)
-            if !adjustsTimer, timerMode == .countdown, let start = parseStartInput(at: .now), start <= .now {
-                let deadline = start.addingTimeInterval(Double(focusMinutes) * 60)
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let remaining = deadline.timeIntervalSince(context.date)
-                    Text(remaining > 0 ? "剩余专注时间 \(focusTimeText(remaining, countdown: true))" : "这轮专注已到时")
-                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
             if !adjustsTimer && !canStartTimer {
                 Text("请先结束当前计时或休息。")
                     .font(.caption).foregroundStyle(.secondary)
+            } else if let preview = startPreview(at: previewNow) {
+                if adjustsTimer && preview.added <= 0 {
+                    Text("请选择比原起点更早的时间。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let minutes = preview.minutes, let remaining = preview.remaining, remaining <= 0 {
+                    Label("补入 \(durationText(preview.added))后，这轮 \(minutes) 分钟的专注已到时。请选择更晚的起点。",
+                          systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    let remaining = preview.remaining.map { " · 剩余专注 \(focusTimeText($0, countdown: true))" } ?? ""
+                    Text("补入 \(focusTimeText(preview.added))\(remaining)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
         }
-    }
-
-    private func parseStartInput(at now: Date) -> Date? {
-        let fields = startInput.replacingOccurrences(of: "：", with: ":").split(whereSeparator: \.isWhitespace)
-        guard (1...2).contains(fields.count) else { return nil }
-        let value = fields.count == 1 ? "\(calendarDate(now)) \(fields[0])" : fields.joined(separator: " ")
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = localCalendar
-        formatter.timeZone = localCalendar.timeZone
-        formatter.isLenient = false
-        for format in ["HH:mm", "H:mm", "HH:mm:ss", "H:mm:ss"] {
-            formatter.dateFormat = "yyyy-MM-dd \(format)"
-            if let date = formatter.date(from: value), formatter.string(from: date) == value {
-                return date
-            }
-        }
-        return nil
     }
 
     private func save() {
+        guard canSave(at: .now) else { return }
         let saved: Bool
         if let record {
-            saved = manager.editRecord(record, category: category, title: title, from: start, to: end, reflection: reflection)
+            saved = manager.editRecord(record, category: category, title: title, from: start, to: end,
+                                       reflection: reflection, topic: topic, executionContent: executionContent)
         } else if usesStartOnly {
-            guard let startedAt = parseStartInput(at: .now) else {
-                saveError = "请输入有效的时间，例如 09:30 或 \(calendarDate(.now)) 09:30。"
-                return
-            }
             if let sessionStart {
-                saved = manager.adjustActiveStart(to: startedAt, forSession: sessionStart)
+                saved = manager.adjustActiveStart(to: backdatedStart, forSession: sessionStart)
             } else {
-                guard canStartTimer else {
-                    saveError = "请先结束当前计时或休息。"
-                    return
-                }
                 saved = manager.start(category, title: title, preset: timerMode == .countdown ? focusPreset : nil,
-                                      startedAt: startedAt, reflection: reflection)
+                                      startedAt: backdatedStart, reflection: reflection, topic: topic, executionContent: executionContent)
             }
         } else {
-            saved = manager.addPast(category: category, title: title, from: start, to: end, reflection: reflection)
+            saved = manager.addPast(category: category, title: title, from: start, to: end,
+                                    reflection: reflection, topic: topic, executionContent: executionContent)
         }
         if saved {
             dismiss()
@@ -2672,6 +2978,69 @@ private struct PastRecordForm: View {
             saveError = manager.problem ?? (adjustsTimer ? "无法调整起点。" : "无法保存。")
             manager.problem = nil
         }
+    }
+}
+
+private struct BackdatedStartPicker: View {
+    @Binding var selection: Date
+    let latest: Date
+    @State private var showingCalendar = false
+
+    private var hour: Int { localCalendar.component(.hour, from: selection) }
+    private var minute: Int { localCalendar.component(.minute, from: selection) }
+    private var sameDayAsLatest: Bool { localCalendar.isDate(selection, inSameDayAs: latest) }
+    private var lastHour: Int { sameDayAsLatest ? localCalendar.component(.hour, from: latest) : 23 }
+    private var lastMinute: Int {
+        sameDayAsLatest && hour == lastHour ? localCalendar.component(.minute, from: latest) : 59
+    }
+
+    var body: some View {
+        LabeledContent("实际开始时间") {
+            HStack(spacing: 8) {
+                Button {
+                    showingCalendar.toggle()
+                } label: {
+                    Label(calendarDate(selection, format: "yyyy-MM-dd"), systemImage: "calendar")
+                        .monospacedDigit()
+                }
+                .accessibilityLabel("选择开始日期")
+                .accessibilityValue(calendarDate(selection))
+                .popover(isPresented: $showingCalendar, arrowEdge: .bottom) {
+                    DatePicker("开始日期", selection: Binding(
+                        get: { localCalendar.startOfDay(for: selection) },
+                        set: { date in
+                            selectTime(on: date, hour: hour, minute: minute)
+                            showingCalendar = false
+                        }
+                    ), in: ...localCalendar.startOfDay(for: latest), displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .labelsHidden()
+                    .frame(width: 268)
+                    .padding(12)
+                }
+                Picker("小时", selection: Binding(get: { hour }, set: { selectTime(on: selection, hour: $0, minute: minute) })) {
+                    ForEach(0...lastHour, id: \.self) { value in
+                        Text("\(String(format: "%02d", value)) 时").tag(value)
+                    }
+                }
+                Picker("分钟", selection: Binding(get: { minute }, set: { selectTime(on: selection, hour: hour, minute: $0) })) {
+                    ForEach(0...lastMinute, id: \.self) { value in
+                        Text("\(String(format: "%02d", value)) 分").tag(value)
+                    }
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("开始日期和时间")
+        }
+        .environment(\.calendar, localCalendar)
+        .environment(\.timeZone, localCalendar.timeZone)
+    }
+
+    private func selectTime(on date: Date, hour: Int, minute: Int) {
+        guard let value = localCalendar.date(bySettingHour: hour, minute: minute, second: 0, of: date) else { return }
+        selection = min(value, latest)
     }
 }
 
@@ -2788,14 +3157,17 @@ private struct PlanForm: View {
     @State private var copyingToReminders = false
     @State private var choosingReminder = false
     @State private var confirmingDeletion = false
-    @FocusState private var titleFocused: Bool
-
     private var savedPlan: WorkPlan? { manager.plans.first { $0.id == plan.id } }
+    private var canSave: Bool {
+        plan.end > plan.start && !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         Form {
             if savedPlan == nil { Text("新计划").font(.headline) }
-            TextField("计划名称", text: $plan.title).focused($titleFocused)
+            TaskTitleField(label: "计划名称", title: $plan.title, history: manager.taskTitleHistory,
+                           focusOnAppear: savedPlan == nil, submit: save)
+            PlanTopicField(topic: $plan.topic, history: manager.topicHistory(for: plan.title), submit: save)
             Picker("分类", selection: $plan.category) {
                 ForEach(manager.categoriesForEditing(plan.category)) { Text(manager.categoryName($0)).tag($0) }
             }
@@ -2824,18 +3196,14 @@ private struct PlanForm: View {
                 if savedPlan != nil { ScheduleDeleteButton(label: "删除计划") { confirmingDeletion = true } }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存计划") {
-                    plan.title = plan.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if manager.savePlan(plan) { dismiss() }
-                }
+                Button("保存计划", action: save)
                 .keyboardShortcut(.defaultAction)
-                .disabled(plan.end <= plan.start || plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSave)
             }
         }
         .padding(20).frame(width: 490)
         .environment(\.calendar, localCalendar)
         .environment(\.timeZone, localCalendar.timeZone)
-        .onAppear { if savedPlan == nil { titleFocused = true } }
         .sheet(isPresented: $copyingToReminders) {
             if let savedPlan { ReminderForm(manager: manager, plan: savedPlan) }
         }
@@ -2850,6 +3218,12 @@ private struct PlanForm: View {
         } message: {
             Text(ScheduledDeletion.plan(manager.plans.first { $0.id == plan.id } ?? plan).message)
         }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        plan.title = plan.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if manager.savePlan(plan) { dismiss() }
     }
 }
 
@@ -3031,7 +3405,6 @@ struct ReminderFilterButton: View {
 struct ReminderForm: View {
     @ObservedObject var manager: TimeManager
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var titleFocused: Bool
     @State private var title: String
     @State private var list: String
     @State private var notes = ""
@@ -3058,6 +3431,7 @@ struct ReminderForm: View {
 
     private var firstWeekday: Int { localCalendar.component(.weekday, from: due) }
     private var repeatEndMinimum: Date { localCalendar.startOfDay(for: due) }
+    private var canSave: Bool { !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var repeatUnit: String {
         switch frequency {
         case .daily: return "天"
@@ -3107,7 +3481,8 @@ struct ReminderForm: View {
 
     var body: some View {
         Form {
-            TextField("待办标题", text: $title).focused($titleFocused)
+            TaskTitleField(label: "待办标题", title: $title, history: manager.taskTitleHistory,
+                           focusOnAppear: true, submit: save)
             Picker("保存到", selection: $list) {
                 Text("苹果提醒事项默认列表").tag("")
                 ForEach(manager.reminderLists.filter(\.allowsContentModifications), id: \.calendarIdentifier) { calendar in
@@ -3129,20 +3504,22 @@ struct ReminderForm: View {
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("加入苹果提醒事项") {
-                    let recurrence = hasDue ? frequency.rule(interval: repeatInterval,
-                                                             weekdays: weekdays.union([firstWeekday]),
-                                                             through: hasRepeatEnd ? repeatEndDate : nil) : nil
-                    if manager.addReminder(title: title, due: hasDue ? due : nil, notes: notes,
-                                           listID: list, planID: planID, allDay: allDay, recurrence: recurrence) { dismiss() }
-                }
+                Button("加入苹果提醒事项", action: save)
                 .keyboardShortcut(.defaultAction)
-                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSave)
             }
         }
         .padding(20)
         .frame(width: 480)
-        .onAppear { titleFocused = true }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        let recurrence = hasDue ? frequency.rule(interval: repeatInterval,
+                                                 weekdays: weekdays.union([firstWeekday]),
+                                                 through: hasRepeatEnd ? repeatEndDate : nil) : nil
+        if manager.addReminder(title: title, due: hasDue ? due : nil, notes: notes,
+                               listID: list, planID: planID, allDay: allDay, recurrence: recurrence) { dismiss() }
     }
 }
 

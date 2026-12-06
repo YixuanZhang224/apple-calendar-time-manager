@@ -842,6 +842,10 @@ struct CyclePlanItemDetails: View {
                 Text(item.title).font(.callout.weight(.medium))
                 Text(categoryName).font(.caption).foregroundStyle(.secondary)
             }
+            if let topic = item.topic {
+                Text(topic).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(compact ? 1 : nil)
+            }
             if let notes = item.notes {
                 Text(notes).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(compact ? 2 : nil)
@@ -873,14 +877,15 @@ private struct CyclePlanForm: View {
     let date: Date
     @State var item: CyclePlanItem
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var titleFocused: Bool
+    private var canSave: Bool { !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(cycle.title).font(.headline)
             Text(cycle.label(at: date)).foregroundStyle(.secondary)
-            TextField("计划名称", text: $item.title)
-                .textFieldStyle(.roundedBorder).focused($titleFocused)
+            TaskTitleField(label: "计划名称", title: $item.title, history: manager.taskTitleHistory,
+                           focusOnAppear: true, submit: save)
+            PlanTopicField(topic: $item.topic, history: manager.topicHistory(for: item.title), submit: save)
             Picker("类别", selection: $item.category) {
                 ForEach(manager.categoriesForEditing(item.category)) { Text(manager.categoryName($0)).tag($0) }
             }
@@ -888,15 +893,17 @@ private struct CyclePlanForm: View {
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存计划") {
-                    if manager.saveCyclePlanItem(item, for: cycle, date: date) { dismiss() }
-                }
+                Button("保存计划", action: save)
                 .keyboardShortcut(.defaultAction)
-                .disabled(item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSave)
             }
         }
         .padding(20).frame(width: 400)
-        .onAppear { titleFocused = true }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        if manager.saveCyclePlanItem(item, for: cycle, date: date) { dismiss() }
     }
 }
 
@@ -1328,8 +1335,12 @@ private struct PlanningBlock: View {
             if showStartGrip { grip(gripHeight, action: resizeStart) }
             HStack(spacing: 3) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(plan.title).font(compact ? .caption2.weight(.semibold) : .callout.weight(.medium))
+                    Text(height < 65 && plan.topic != nil ? "\(plan.title) · \(plan.topic ?? "")" : plan.title)
+                        .font(compact ? .caption2.weight(.semibold) : .callout.weight(.medium))
                         .lineLimit(1)
+                    if height >= 65, let topic = plan.topic {
+                        Text(topic).font(.caption2).lineLimit(1).foregroundStyle(.secondary)
+                    }
                     if height >= 50 {
                         Text(planningTime(DateInterval(start: plan.start, end: plan.end)))
                             .font(.caption2.monospacedDigit()).lineLimit(1).foregroundStyle(.secondary)
@@ -1356,7 +1367,8 @@ private struct PlanningBlock: View {
         .overlay(alignment: .leading) {
             Capsule().fill(tint).frame(width: 3).allowsHitTesting(false)
         }
-        .help("\(plan.title) · \(planningTime(DateInterval(start: plan.start, end: plan.end)))")
+        .help([plan.title, plan.topic, planningTime(DateInterval(start: plan.start, end: plan.end))]
+            .compactMap { $0 }.joined(separator: " · "))
         .contextMenu {
             Button("编辑计划", action: open)
             Button("开始计时", action: start).disabled(!canStart)
