@@ -1,5 +1,51 @@
 import Foundation
 
+struct PlanningQueue {
+    struct Scheduled: Identifiable {
+        enum ID: Hashable {
+            case slot(UUID)
+            case cycle(UUID)
+            case task(String, ActivityCategory)
+        }
+
+        let id: ID
+        let source: CyclePlanSource?
+        let blocks: [WorkPlan]
+
+        var title: String { blocks[0].title }
+        var category: ActivityCategory { blocks[0].category }
+    }
+
+    let pending: [CyclePlanItem]
+    let scheduled: [Scheduled]
+
+    init(period: ReviewPeriod, date: Date, log: ActivityLog) {
+        let plans = (log.plans ?? []).filter { $0.end > $0.start }
+        let scheduledIDs = Set(plans.compactMap(\.cycleItemID))
+        pending = (log.cyclePlans?[PlanCycle(period).key(at: date)] ?? []).filter { !scheduledIDs.contains($0.id) }
+
+        let range = period.interval(at: date)
+        let sources = log.cyclePlanSources
+        let visible = plans.filter { $0.overlaps(range) }.sorted {
+            $0.start == $1.start ? $0.id.uuidString < $1.id.uuidString : $0.start < $1.start
+        }
+        func groupID(for plan: WorkPlan) -> Scheduled.ID {
+            if period != .day { return .task(TaskTitle.key(plan.title), plan.category) }
+            if let id = plan.cycleItemID, sources[id] != nil { return .cycle(id) }
+            return .slot(plan.id)
+        }
+        let groups = Dictionary(grouping: visible, by: groupID)
+        scheduled = visible.compactMap { plan in
+            let id = groupID(for: plan)
+            guard let blocks = groups[id], blocks.first?.id == plan.id else { return nil }
+            let source = plan.cycleItemID.flatMap { parentID in
+                blocks.allSatisfy { $0.cycleItemID == parentID } ? sources[parentID] : nil
+            }
+            return Scheduled(id: id, source: source, blocks: blocks)
+        }
+    }
+}
+
 struct PlanningActualSlice: Identifiable {
     let record: Activity
     let spanIndex: Int

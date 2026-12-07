@@ -10,6 +10,12 @@
 
 InTime 是一个原生 Mac App。我用它安排每天和每周的工作，记录实际投入的时间，最后把计划、计时和心得带回同一份复盘里。
 
+## 1.4.61 更新
+
+- **日、周、月侧栏联动**。从时间表新建的计划和已排期的周期计划会显示在对应日期的「待安排」中。每个视图默认收起「已安排」，待排任务放在上方。
+- **同名同类时段归组**。周、月视图展开「已安排」后，同名同类的计划只显示一行。展开任务可查看每段的日期和时间。
+- **拖动、定位与改期**。待排任务可以直接拖进时间表。点已排时段可跳到对应日期并高亮，拖动把手或点铅笔可单独改期。
+
 ## 1.4.57 更新
 
 - **计划与实际对比图**。每个任务用两条同尺度的横条显示计划和实际时长，旁边标出用时差。展开可看计划备注、分段计时和对比心得。点「查看规划」打开原计划，点计时明细可定位并高亮时间轴中的记录。跨日计时可直接打开原记录。
@@ -104,7 +110,7 @@ InTime 是一个原生 Mac App。我用它安排每天和每周的工作，记�
 
 ## 下载后怎么用？
 
-支持 **macOS 14 及以上**，适用于 Apple 芯片和 Intel Mac。解压下载包后打开「InTime.app」，也可以把它拖进「应用程序」。需要同步时，可从「设置」连接苹果日历和提醒事项。[下载 InTime 1.4.57 Mac 测试版](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/download/v1.4.57-test.1/InTime-macOS-1.4.57-universal-test.zip) · [发行说明](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.57-test.1)
+支持 **macOS 14 及以上**，适用于 Apple 芯片和 Intel Mac。解压下载包后打开「InTime.app」，也可以把它拖进「应用程序」。需要同步时，可从「设置」连接苹果日历和提醒事项。[下载 InTime 1.4.61 Mac 测试版](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/download/v1.4.61-test.1/InTime-macOS-1.4.61-universal-test.zip) · [发行说明](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.61-test.1)
 
 测试版使用临时签名。安装或升级时，macOS 可能提示检查应用和权限。若升级后 App 仍显示需要连接，可在「系统设置 → 隐私与安全性」里重新切换该 App 的日历或提醒事项权限，再重开 App。
 

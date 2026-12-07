@@ -753,9 +753,6 @@ final class TimeManager: ObservableObject {
                                              notes: updated.notes, cycleItemID: updated.id)
             block.start = executionTime.start
             block.end = executionTime.end
-            if originalItem?.title != updated.title { block.title = updated.title }
-            if originalItem?.category != updated.category { block.category = updated.category }
-            if originalItem?.notes != updated.notes { block.notes = updated.notes }
             scheduledBlock = block
         }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
@@ -763,7 +760,8 @@ final class TimeManager: ObservableObject {
         } else {
             items.append(updated)
         }
-        return commitCyclePlan(items, for: cycle, date: date, status: "已保存\(cycle.title)", scheduledBlock: scheduledBlock)
+        return commitCyclePlan(items, for: cycle, date: date, status: "已保存\(cycle.title)",
+                               scheduledBlock: scheduledBlock, revision: originalItem.map { ($0, updated) })
     }
 
     func deleteCyclePlanItem(_ item: CyclePlanItem, from cycle: PlanCycle, date: Date) -> Bool {
@@ -775,17 +773,24 @@ final class TimeManager: ObservableObject {
 
     private func commitCyclePlan(_ items: [CyclePlanItem], for cycle: PlanCycle, date: Date,
                                  status message: String, removingLinkTo removedID: UUID? = nil,
-                                 scheduledBlock: WorkPlan? = nil) -> Bool {
+                                 scheduledBlock: WorkPlan? = nil,
+                                 revision: (previous: CyclePlanItem, updated: CyclePlanItem)? = nil) -> Bool {
         let key = cycle.key(at: date)
         var next = log
         var allItems = next.cyclePlans ?? [:]
         allItems[key] = items.isEmpty ? nil : items
         next.cyclePlans = allItems.isEmpty ? nil : allItems
+        var affectedBlocks: [WorkPlan] = []
         if let scheduledBlock {
             let previous = next.plans?.first { $0.id == scheduledBlock.id }
             next.plans = (next.plans ?? []).filter { $0.id != scheduledBlock.id } + [scheduledBlock]
-            queueReports(for: [], affectingPlans: [previous, scheduledBlock].compactMap { $0 }, in: &next)
+            affectedBlocks = [previous, scheduledBlock].compactMap { $0 }
         }
+        if let revision {
+            let source = CyclePlanSource(key: key, item: revision.updated)
+            affectedBlocks += next.synchronizePlanDetails(of: source, from: revision.previous, to: revision.updated)
+        }
+        if !affectedBlocks.isEmpty { queueReports(for: [], affectingPlans: affectedBlocks, in: &next) }
         if let removedID {
             let affected = next.records.filter { $0.cycleItemID == removedID }
             if let blocks = next.plans {
@@ -801,11 +806,7 @@ final class TimeManager: ObservableObject {
             }
             if !affected.isEmpty { queueReports(for: affected, in: &next) }
         }
-        if let period = cycle.reviewPeriod {
-            let start = period.interval(at: date).start
-            let url = ReviewWriter.url(for: period, date: start, directory: reviewDirectory)
-            queueExistingReports([url: PendingReview(period: period, date: start)], in: &next)
-        }
+        queueCycleReport(for: cycle, at: date, in: &next)
         guard saveLog(next) else { return false }
         reportStamps.removeValue(forKey: key)
         status = message
@@ -873,8 +874,14 @@ final class TimeManager: ObservableObject {
         if let previous { updated.removeAll { $0.id == previous.id } }
         if let plan { updated.append(plan) }
         next.plans = updated
+        var affectedPlans = [plan, previous].compactMap { $0 }
+        if let plan, let previous, !plan.hasSameDetails(as: previous),
+           let id = plan.cycleItemID, let source = next.cyclePlanSources[id] {
+            affectedPlans += next.synchronizePlanDetails(of: source, from: previous, to: plan)
+            if let (cycle, date) = source.period { queueCycleReport(for: cycle, at: date, in: &next) }
+        }
         let unlinked = plan == nil ? previous.map { removed in next.records.filter { $0.planID == removed.id } } ?? [] : []
-        queueReports(for: unlinked, affectingPlans: [plan, previous].compactMap { $0 }, in: &next)
+        queueReports(for: unlinked, affectingPlans: affectedPlans, in: &next)
         guard saveLog(next) else { return false }
         status = message
         retryChangedReports()
@@ -1822,6 +1829,13 @@ final class TimeManager: ObservableObject {
         if !changes.isEmpty {
             next.dirtyReports = Array(Set((next.dirtyReports ?? []) + changes))
         }
+    }
+
+    private func queueCycleReport(for cycle: PlanCycle, at date: Date, in next: inout ActivityLog) {
+        guard let period = cycle.reviewPeriod else { return }
+        let start = period.interval(at: date).start
+        let url = ReviewWriter.url(for: period, date: start, directory: reviewDirectory)
+        queueExistingReports([url: PendingReview(period: period, date: start)], in: &next)
     }
 
     private func retryChangedReports() {

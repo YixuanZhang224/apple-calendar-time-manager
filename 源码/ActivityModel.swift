@@ -305,7 +305,25 @@ struct PlanReminderLink: Codable, Equatable {
     }
 }
 
-struct WorkPlan: Identifiable, Codable {
+protocol PlanDetails {
+    var title: String { get set }
+    var category: ActivityCategory { get set }
+    var notes: String? { get set }
+}
+
+extension PlanDetails {
+    func hasSameDetails(as other: some PlanDetails) -> Bool {
+        title == other.title && category == other.category && notes == other.notes
+    }
+
+    func applyChanges(from previous: Self, to target: inout some PlanDetails) {
+        if title != previous.title { target.title = title }
+        if category != previous.category { target.category = category }
+        if notes != previous.notes { target.notes = notes }
+    }
+}
+
+struct WorkPlan: Identifiable, Codable, PlanDetails {
     var id = UUID()
     var title: String
     var category: ActivityCategory
@@ -315,9 +333,13 @@ struct WorkPlan: Identifiable, Codable {
     var comparisonNote: String?
     var notes: String?
     var cycleItemID: UUID?
+
+    func overlaps(_ range: DateInterval) -> Bool {
+        end > start && start < range.end && end > range.start
+    }
 }
 
-struct CyclePlanItem: Identifiable, Codable {
+struct CyclePlanItem: Identifiable, Codable, PlanDetails {
     var id = UUID()
     var title: String
     var category: ActivityCategory
@@ -470,6 +492,23 @@ enum PlanCycle: String, CaseIterable, Identifiable {
     }
 }
 
+struct CyclePlanSource {
+    let key: String
+    let item: CyclePlanItem
+
+    var period: (cycle: PlanCycle, date: Date)? {
+        let parts = key.split(separator: "|", maxSplits: 1)
+        guard parts.count == 2, let cycle = PlanCycle(rawValue: String(parts[0])) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = localCalendar
+        formatter.timeZone = localCalendar.timeZone
+        formatter.dateFormat = cycle == .year ? "yyyy" : "yyyy-MM-dd"
+        guard let date = formatter.date(from: String(parts[1])), cycle.key(at: date) == key else { return nil }
+        return (cycle, date)
+    }
+}
+
 enum ReminderScope: String, CaseIterable, Identifiable {
     case todayAndUndated = "今日、逾期和无日期"
     case due = "今日和逾期"
@@ -571,6 +610,34 @@ struct ActivityLog: Codable {
     var periodSummaries: [String: String]?
     var syncReflectionsToCalendar: Bool?
     var deletedActivities: [ActivityDeletion]?
+
+    var cyclePlanSources: [UUID: CyclePlanSource] {
+        (cyclePlans ?? [:]).reduce(into: [:]) { sources, bucket in
+            for item in bucket.value {
+                sources[item.id] = CyclePlanSource(key: bucket.key, item: item)
+            }
+        }
+    }
+
+    mutating func synchronizePlanDetails<Details: PlanDetails>(
+        of source: CyclePlanSource, from previous: Details, to updated: Details
+    ) -> [WorkPlan] {
+        guard !updated.hasSameDetails(as: previous) else { return [] }
+        if let index = cyclePlans?[source.key]?.firstIndex(where: { $0.id == source.item.id }) {
+            var item = source.item
+            updated.applyChanges(from: previous, to: &item)
+            cyclePlans?[source.key]?[index] = item
+        }
+        guard var blocks = plans else { return [] }
+        var affected: [WorkPlan] = []
+        for index in blocks.indices where blocks[index].cycleItemID == source.item.id {
+            let block = blocks[index]
+            updated.applyChanges(from: previous, to: &blocks[index])
+            if !blocks[index].hasSameDetails(as: block) { affected.append(blocks[index]) }
+        }
+        if !affected.isEmpty { plans = blocks }
+        return affected
+    }
 
     mutating func mergeCalendarRecords(_ incoming: [Activity]) -> Bool {
         var indices = Dictionary(records.enumerated().map { ($0.element.id, $0.offset) },

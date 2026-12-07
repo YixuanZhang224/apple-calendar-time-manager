@@ -25,6 +25,14 @@ private struct PlanningFrameReader: View {
     }
 }
 
+private struct PlanningJump: Equatable {
+    let id = UUID()
+    let planID: UUID
+    let day: Date
+    let hour: Int
+    let endHour: Int
+}
+
 private enum PlanningPresentation: String, CaseIterable, Identifiable {
     case grid = "网格"
     case list = "清单"
@@ -113,6 +121,7 @@ struct PlanningView: View {
     @State private var firstHour = 0
     @State private var lastHour = 24
     @State private var calendarEntries: [PlanningEntry] = []
+    @State private var planJump: PlanningJump?
     @State private var cycleDraft: CycleEdit?
     @State private var cycleDeletion: CycleEdit?
     @State private var addingReminder = false
@@ -120,7 +129,7 @@ struct PlanningView: View {
     @AppStorage("visibleReminderList") private var reminderList = ""
     @AppStorage("visibleReminderLabel") private var reminderLabels = ""
     @State private var frames: [PlanningFrame: CGRect] = [:]
-    @GestureState private var dropPoint: CGPoint?
+    @GestureState private var queuePreview: DateInterval?
     @GestureState private var queueDragOffset: CGFloat = 0
 
     private let queueMinimumWidth: CGFloat = 200
@@ -183,15 +192,27 @@ struct PlanningView: View {
         return first..<last
     }
 
+    private var gridJump: PlanningJump? {
+        guard period == .day, let planJump, localCalendar.isDate(date, inSameDayAs: planJump.day) else { return nil }
+        return planJump
+    }
+
+    private var gridHours: Range<Int> {
+        let hours = displayedHours
+        guard let jump = gridJump else { return hours }
+        return min(jump.hour, hours.lowerBound)..<max(jump.endHour, hours.upperBound)
+    }
+
     private var visibleRange: DateInterval { period.interval(at: date) }
     private var canStart: Bool { manager.active == nil && manager.focusBreak == nil }
 
     private var showsPlanning: Bool { content != .actual }
+    private var canDragFromQueue: Bool { usesGrid && showsPlanning }
 
     private var visibleEntries: [PlanningEntry] {
         let range = visibleRange
         let planned = showsPlanning
-            ? manager.plans.filter { $0.start < range.end && $0.end > range.start }.map(PlanningEntry.init) + calendarEntries
+            ? manager.plans.filter { $0.overlaps(range) }.map(PlanningEntry.init) + calendarEntries
             : []
         guard content != .planning else { return planned }
         return planned + PlanningActualSlice.visible(in: range, records: manager.log.records).map(PlanningEntry.init)
@@ -224,6 +245,9 @@ struct PlanningView: View {
         .coordinateSpace(name: planningSpace)
         .onChange(of: usesGrid) { _, _ in queueOverride = nil }
         .onChange(of: period) { _, _ in queuePage = nil }
+        .onChange(of: visibleRange) { _, _ in
+            if gridJump == nil { planJump = nil }
+        }
         .onPreferenceChange(PlanningFrames.self) { frames = $0 }
         .task(id: visibleRange) { refreshCalendar() }
         .onReceive(manager.$plannedEvents) { _ in refreshCalendar() }
@@ -253,10 +277,10 @@ struct PlanningView: View {
         } else if period == .month {
             monthGrid(entries, remindersByDay: remindersByDay)
         } else {
-            PlanningGrid(days: days, entries: entries, hours: displayedHours,
+            PlanningGrid(days: days, entries: entries, hours: gridHours, jump: gridJump,
                          canStart: canStart, canAddPlan: showsPlanning, split: content == .combined,
                          remindersByDay: remindersByDay, completeReminder: { manager.complete($0.item) },
-                         reminderPreview: dropPoint.flatMap(dropSlot),
+                         queuePreview: queuePreview,
                          create: addDraft, save: { _ = manager.savePlan($0) },
                          edit: edit, editRecord: editRecord, start: start, delete: delete,
                          showDay: showDay)
@@ -459,19 +483,32 @@ struct PlanningView: View {
     }
 
     private func cycleQueue(_ cycle: PlanCycle) -> some View {
-        let items = manager.cyclePlanItems(for: cycle, date: date)
-        let slots = items.isEmpty ? [:] : manager.cyclePlanSchedule
+        let projection = cycle.reviewPeriod.map { PlanningQueue(period: $0, date: date, log: manager.log) }
+        let items = projection?.pending ?? manager.cyclePlanItems(for: cycle, date: date)
+        let scheduled = projection?.scheduled ?? []
+        let yearSlots = cycle == .year && !items.isEmpty ? manager.cyclePlanSchedule : [:]
         return VStack(alignment: .leading, spacing: 6) {
             Text(cycle == .year ? "\(cycle.label(at: date))计划" : cycle.label(at: date))
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 .lineLimit(1).minimumScaleFactor(0.75)
-            if items.isEmpty {
+            if items.isEmpty && scheduled.isEmpty {
                 Text("暂无\(cycle.title)").font(.callout).foregroundStyle(.secondary)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 5) {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        if !items.isEmpty && !scheduled.isEmpty {
+                            queueSectionTitle("未排期")
+                        }
                         ForEach(items) { item in
-                            cycleQueueRow(item, cycle: cycle, slots: slots[item.id, default: []])
+                            cycleQueueRow(item, cycle: cycle, slots: yearSlots[item.id, default: []])
+                        }
+                        if !scheduled.isEmpty {
+                            DisclosureGroup {
+                                ForEach(scheduled) { group in scheduledQueueRow(group) }
+                            } label: {
+                                queueSectionTitle("已安排 · \(scheduled.count) 项")
+                            }
+                            .id(cycle.key(at: date))
                         }
                     }
                 }
@@ -479,19 +516,115 @@ struct PlanningView: View {
         }
     }
 
+    private func queueSectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            .padding(.top, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func scheduledQueueRow(_ group: PlanningQueue.Scheduled) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if group.blocks.count == 1, let block = group.blocks.first {
+                scheduledTitle(group, draggable: block)
+                scheduledBlockRow(block)
+            } else {
+                DisclosureGroup {
+                    ForEach(group.blocks) { block in
+                        scheduledBlockRow(block).padding(.top, 3)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        scheduledTitle(group)
+                        Text("\(group.blocks.count) 段").foregroundStyle(.secondary).fixedSize()
+                    }
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.vertical, 4)
+        .contextMenu {
+            if let source = group.source { cyclePlanActions(source) }
+        }
+    }
+
+    private func scheduledTitle(_ group: PlanningQueue.Scheduled, draggable block: WorkPlan? = nil) -> some View {
+        queuePlanTitle(group.title, category: group.category)
+            .contentShape(Rectangle())
+            .gesture(scheduleGesture(duration: block.map { $0.end.timeIntervalSince($0.start) }) { interval in
+                if let block { moveScheduledPlan(block, to: interval.start) }
+            }, including: block != nil && canDragFromQueue ? .all : .subviews)
+    }
+
+    private func queuePlanTitle(_ title: String, category: ActivityCategory) -> some View {
+        let hex = category.hex
+        return HStack(spacing: 5) {
+            Circle().fill(Color(red: Double(hex >> 16) / 255,
+                                green: Double((hex >> 8) & 255) / 255, blue: Double(hex & 255) / 255))
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(title).font(.callout.weight(.medium)).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("\(title) · \(manager.categoryName(category))")
+    }
+
+    private func scheduledBlockRow(_ block: WorkPlan) -> some View {
+        let label = planTimeLabel(block, relativeTo: period == .day ? date : nil)
+        let drag = scheduleGesture(duration: block.end.timeIntervalSince(block.start)) {
+            moveScheduledPlan(block, to: $0.start)
+        }
+        return HStack(spacing: 4) {
+            if canDragFromQueue { queueDragHandle(drag, hint: "拖动更改此时段") }
+            Button { locatePlan(block) } label: {
+                Text(label).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .buttonStyle(.borderless)
+            .help("在时间表定位")
+            .accessibilityLabel("定位 \(block.title) \(label)")
+            Spacer(minLength: 0)
+            Button { edit(block) } label: { Image(systemName: "pencil") }
+                .buttonStyle(.borderless).help("编辑或改期")
+                .accessibilityLabel("编辑时段 \(block.title) \(label)")
+            Menu {
+                Button("开始计时") { start(block) }.disabled(!canStart)
+                if let id = block.cycleItemID, let source = manager.log.cyclePlanSources[id] {
+                    cyclePlanActions(source)
+                }
+                Button("删除时段…", role: .destructive) { delete(.plan(block)) }
+            } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("时段操作 \(block.title) \(label)")
+        }
+    }
+
+    @ViewBuilder
+    private func cyclePlanActions(_ source: CyclePlanSource) -> some View {
+        if let origin = source.period {
+            let request = CycleEdit(cycle: origin.cycle, date: origin.date, item: source.item)
+            Button("另排时段…") { openCycleTimeEditor(source.item, in: defaultSlot) }
+            Button("编辑\(origin.cycle.title)") { cycleDraft = request }
+            Button("移除\(origin.cycle.title)…", role: .destructive) { cycleDeletion = request }
+        }
+    }
+
     private func cycleQueueRow(_ item: CyclePlanItem, cycle: PlanCycle, slots: [WorkPlan]) -> some View {
         let request = CycleEdit(cycle: cycle, date: date, item: item)
+        let drag = scheduleGesture { placeCycleItem(item, in: $0) }
         return HStack(alignment: .top, spacing: 5) {
-            if usesGrid && showsPlanning {
-                Image(systemName: "line.3.horizontal").font(.caption2)
-                    .foregroundStyle(.secondary).accessibilityHidden(true)
-                    .padding(.top, 3)
-                    .gesture(scheduleGesture { placeCycleItem(item, in: $0) })
+            if canDragFromQueue {
+                queueDragHandle(drag, hint: "拖到时间表安排时段")
             }
-            CyclePlanItemDetails(item: item, categoryName: manager.categoryName(item.category),
-                                 blocks: slots, date: date, compact: true)
+            Group {
+                if cycle == .year {
+                    CyclePlanItemDetails(item: item, categoryName: manager.categoryName(item.category),
+                                         blocks: slots, date: date, compact: true)
+                } else {
+                    queuePlanTitle(item.title, category: item.category)
+                }
+            }
                 .contentShape(Rectangle())
-                .gesture(scheduleGesture { placeCycleItem(item, in: $0) })
+                .gesture(drag, including: canDragFromQueue ? .all : .subviews)
                 .onTapGesture(count: 2) { cycleDraft = request }
             Button {
                 manager.startCyclePlanItem(item)
@@ -511,6 +644,16 @@ struct PlanningView: View {
         }
         .font(.caption)
         .padding(6).background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 6))
+    }
+
+    private func queueDragHandle(_ drag: some Gesture, hint: String) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(width: 18, height: 18)
+            .contentShape(Rectangle())
+            .gesture(drag)
+            .help(hint)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder
@@ -559,7 +702,8 @@ struct PlanningView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .gesture(scheduleGesture { placeReminder(entry, in: $0) })
+            .gesture(scheduleGesture { placeReminder(entry, in: $0) },
+                     including: canDragFromQueue ? .all : .subviews)
             Button {
                 let slot = PlanningDay(at: date).reminderSlot(due: entry.due, hours: displayedHours)
                 edit(linked ?? reminderPlan(entry, in: slot))
@@ -691,11 +835,20 @@ struct PlanningView: View {
         dayWeekPresentation = .grid
     }
 
+    private func locatePlan(_ block: WorkPlan) {
+        showDay(block.start)
+        if !showsPlanning { content = .combined }
+        let day = PlanningDay(at: block.start)
+        let lastHour = Int(ceil(day.minute(at: min(block.end, day.interval.end)) / 60))
+        planJump = PlanningJump(planID: block.id, day: day.id,
+                                hour: localCalendar.component(.hour, from: block.start), endHour: lastHour)
+    }
+
     private func monthGrid(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderOccurrence]]) -> some View {
         let firstWeekday = localCalendar.component(.weekday, from: visibleRange.start)
         let leading = (firstWeekday - localCalendar.firstWeekday + 7) % 7
         let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 2), count: 7)
-        let dropDay = dropPoint.flatMap(monthDay)
+        let dropDay = queuePreview.map { localCalendar.startOfDay(for: $0.start) }
         return ScrollView {
             LazyVGrid(columns: columns, spacing: 2) {
                 ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { weekday in
@@ -778,6 +931,15 @@ struct PlanningView: View {
         }
     }
 
+    private func moveScheduledPlan(_ plan: WorkPlan, to start: Date) {
+        guard let saved = manager.plans.first(where: { $0.id == plan.id }), saved.start != start else { return }
+        var updated = saved
+        updated.start = start
+        updated.end = start.addingTimeInterval(saved.end.timeIntervalSince(saved.start))
+        if period == .month { edit(updated) }
+        else { _ = manager.savePlan(updated) }
+    }
+
     private func reminderPlan(_ entry: ReminderEntry, in slot: DateInterval) -> WorkPlan {
         WorkPlan(title: entry.title, category: manager.selectedCategory, start: slot.start,
                  end: slot.end, reminderLink: entry.planLink, notes: entry.item.notes)
@@ -791,10 +953,14 @@ struct PlanningView: View {
         }
     }
 
-    private func scheduleGesture(_ place: @escaping (DateInterval) -> Void) -> some Gesture {
+    private func scheduleGesture(duration: TimeInterval? = nil,
+                                 _ place: @escaping (DateInterval) -> Void) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(planningSpace))
-            .updating($dropPoint) { value, point, _ in
-                if usesGrid && showsPlanning { point = value.location }
+            .updating($queuePreview) { value, preview, _ in
+                preview = dropSlot(at: value.location)
+                if let slot = preview, let duration {
+                    preview = DateInterval(start: slot.start, duration: duration)
+                }
             }
             .onEnded { value in
                 if let interval = dropSlot(at: value.location) { place(interval) }
@@ -813,15 +979,15 @@ struct PlanningView: View {
     }
 
     private func dropSlot(at point: CGPoint) -> DateInterval? {
-        guard usesGrid, showsPlanning else { return nil }
+        guard canDragFromQueue else { return nil }
         if period == .month {
             return monthDay(at: point).map { PlanningDay(at: $0).reminderSlot(due: nil, hours: displayedHours) }
         }
         guard !days.isEmpty, let canvas = frames[.canvas], let viewport = frames[.viewport],
               canvas.width > 0, canvas.intersection(viewport).contains(point) else { return nil }
-        let columns = PlanningGridColumns(width: canvas.width, dayCount: days.count, split: content == .combined)
-        guard let column = columns.planningDayIndex(at: point.x - canvas.minX) else { return nil }
-        let hours = displayedHours
+        let columns = PlanningGridColumns(width: canvas.width, dayCount: days.count, split: false)
+        let column = columns.dayIndex(at: point.x - canvas.minX)
+        let hours = gridHours
         let minutes = Double(hours.lowerBound * 60) + Double((point.y - canvas.minY) / planningHourHeight) * 60
         return days[column].slot(at: minutes, hours: hours)
     }
@@ -851,7 +1017,7 @@ struct CyclePlanItemDetails: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !blocks.isEmpty {
-                Text(blocks.map(timeLabel).joined(separator: " · "))
+                Text(blocks.map { planTimeLabel($0, relativeTo: date) }.joined(separator: " · "))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .lineLimit(compact ? 1 : nil)
             }
@@ -863,11 +1029,13 @@ struct CyclePlanItemDetails: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func timeLabel(_ block: WorkPlan) -> String {
-        let startFormat = localCalendar.isDate(block.start, inSameDayAs: date) ? "HH:mm" : "M/d HH:mm"
-        let endFormat = localCalendar.isDate(block.end, inSameDayAs: block.start) ? "HH:mm" : "M/d HH:mm"
-        return "\(calendarDate(block.start, format: startFormat))–\(calendarDate(block.end, format: endFormat))"
-    }
+}
+
+private func planTimeLabel(_ block: WorkPlan, relativeTo date: Date?) -> String {
+    let sameDay = date.map { localCalendar.isDate(block.start, inSameDayAs: $0) } ?? false
+    let startFormat = sameDay ? "HH:mm" : "M/d HH:mm"
+    let endFormat = localCalendar.isDate(block.end, inSameDayAs: block.start) ? "HH:mm" : "M/d HH:mm"
+    return "\(calendarDate(block.start, format: startFormat))–\(calendarDate(block.end, format: endFormat))"
 }
 
 private struct CyclePlanForm: View {
@@ -956,12 +1124,13 @@ private struct PlanningGrid: View {
     let days: [PlanningDay]
     let entries: [PlanningEntry]
     let hours: Range<Int>
+    let jump: PlanningJump?
     let canStart: Bool
     let canAddPlan: Bool
     let split: Bool
     let remindersByDay: [Date: [ReminderOccurrence]]
     let completeReminder: (ReminderEntry) -> Void
-    let reminderPreview: DateInterval?
+    let queuePreview: DateInterval?
     let create: (DateInterval) -> Void
     let save: (WorkPlan) -> Void
     let edit: (WorkPlan) -> Void
@@ -998,20 +1167,25 @@ private struct PlanningGrid: View {
                 }
                 .background { PlanningFrameReader(region: .viewport) }
                 .scrollIndicators(.hidden)
-                .onAppear { proxy.scrollTo(initialHour, anchor: .top) }
+                .onAppear { scrollToPlan(proxy) }
+                .onChange(of: jump) { _, _ in scrollToPlan(proxy) }
                 .onChange(of: hours) { _, _ in
                     clearPreview()
-                    proxy.scrollTo(initialHour, anchor: .top)
+                    scrollToPlan(proxy)
                 }
                 .onChange(of: canAddPlan) { _, _ in clearPreview() }
                 .onChange(of: split) { _, _ in clearPreview() }
                 .onChange(of: days) { _, _ in
                     clearPreview()
-                    proxy.scrollTo(initialHour, anchor: .top)
+                    scrollToPlan(proxy)
                 }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func scrollToPlan(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(jump?.hour ?? initialHour, anchor: .top)
     }
 
     private var initialHour: Int {
@@ -1130,7 +1304,7 @@ private struct PlanningGrid: View {
                 }
             }
 
-            if let highlighted = adjustment.map({ DateInterval(start: $0.start, end: $0.end) }) ?? selection ?? reminderPreview {
+            if let highlighted = adjustment.map({ DateInterval(start: $0.start, end: $0.end) }) ?? selection ?? queuePreview {
                 highlight(highlighted, columns: columns).allowsHitTesting(false)
             }
             TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -1199,6 +1373,12 @@ private struct PlanningGrid: View {
                               resizeEnd: adjustmentGesture(plan, from: day, columns: columns, edge: .end),
                               open: { edit(plan) }, start: { start(plan) }, delete: { delete(.plan(plan)) })
                     .opacity(adjustment?.id == plan.id ? 0.4 : 1)
+                    .overlay {
+                        if jump?.planID == plan.id {
+                            RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
             } else if let record = item.actual {
                 HStack(spacing: 4) {
                     if blockWidth >= 58 { Image(systemName: "clock.fill").accessibilityHidden(true) }
