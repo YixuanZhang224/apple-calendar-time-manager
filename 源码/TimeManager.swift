@@ -247,7 +247,6 @@ final class TimeManager: ObservableObject {
     @Published private(set) var reviewDirectory = AppPaths.defaultReports
     private var keepDeadlineNotificationUntil = Date.distantPast
     private var focusReflectionDraft: String?
-    private var focusExecutionDraft: String?
     private var focusReflectionSaveTask: Task<Void, Never>?
 
     @Published var autoExport = true {
@@ -302,40 +301,12 @@ final class TimeManager: ObservableObject {
     var taskTitleHistory: [String] {
         let executed = log.records.sorted { $0.start > $1.start }.map(\.title)
         let scheduled = plans.reversed().map(\.title)
-        return executed + scheduled + recentCycleItems.map(\.title) + reminders.map(\.title)
-    }
-
-    private var recentCycleItems: [CyclePlanItem] {
-        (log.cyclePlans ?? [:]).sorted {
+        let periods = (log.cyclePlans ?? [:]).sorted {
             let first = $0.key.split(separator: "|").last ?? ""
             let second = $1.key.split(separator: "|").last ?? ""
             return first == second ? $0.key < $1.key : first > second
-        }.flatMap { $0.value.reversed() }
-    }
-
-    func topicHistory(for title: String) -> [String] {
-        let key = TaskTitle.key(title)
-        guard !key.isEmpty else { return [] }
-        let records = log.records.filter { record in
-            guard record.topic != nil else { return false }
-            if TaskTitle.key(record.title) == key { return true }
-            let linkedTitle = linkedPlanTitle(planID: record.planID, cycleItemID: record.cycleItemID,
-                                              taskTitle: record.linkedTaskTitle)
-            return linkedTitle.map(TaskTitle.key) == key
-        }.sorted { $0.start > $1.start }
-        let scheduled = plans.reversed().filter { TaskTitle.key($0.title) == key }
-        let items = recentCycleItems.filter { TaskTitle.key($0.title) == key }
-        return records.compactMap(\.topic) + scheduled.compactMap(\.topic) + items.compactMap(\.topic)
-    }
-
-    func plannedTopics(for title: String, at date: Date = .now) -> [String] {
-        let key = TaskTitle.key(title)
-        guard !key.isEmpty else { return [] }
-        let day = ReviewPeriod.day.interval(at: date)
-        let scheduled = plans.filter { $0.start < day.end && $0.end > day.start && TaskTitle.key($0.title) == key }
-        let items = cyclePlanItems(for: .day, date: date).filter { TaskTitle.key($0.title) == key }
-        var seen = Set<String>()
-        return (scheduled.compactMap(\.topic) + items.compactMap(\.topic)).filter { seen.insert(TaskTitle.key($0)).inserted }
+        }.flatMap { $0.value.reversed().map(\.title) }
+        return executed + scheduled + periods + reminders.map(\.title)
     }
 
     var cyclePlanSchedule: [UUID: [WorkPlan]] {
@@ -482,7 +453,7 @@ final class TimeManager: ObservableObject {
     @discardableResult
     func start(_ category: ActivityCategory, title: String = "", preset: FocusPreset? = nil,
                planID: UUID? = nil, cycleItemID: UUID? = nil, startedAt: Date = .now,
-               reflection: String = "", topic: String? = nil, executionContent: String = "") -> Bool {
+               reflection: String = "") -> Bool {
         guard active == nil, focusBreak == nil else { return false }
         let now = Date.now
         guard startedAt <= now else {
@@ -491,19 +462,13 @@ final class TimeManager: ObservableObject {
         }
         let category = currentCategory(category)
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let selectedTopic = topic.flatMap(normalizedReflection)
-        let association = planID == nil && cycleItemID == nil ? matchingPlan(title: text, topic: selectedTopic, at: startedAt) : nil
-        let linkedPlanID = planID ?? association?.planID
-        let linkedCycleID = cycleItemID ?? association?.cycleItemID
+        let association = planID == nil && cycleItemID == nil ? matchingPlan(title: text, at: startedAt) : nil
         let session = ActiveActivity(title: text.isEmpty ? categoryName(category) : text, category: category,
-                                     start: startedAt, planID: linkedPlanID,
+                                     start: startedAt, planID: planID ?? association?.planID,
                                      preset: preset == .custom ? .standard : preset,
                                      reflection: normalizedReflection(reflection),
                                      customTiming: preset == .custom ? customFocusTiming : nil,
-                                     cycleItemID: linkedCycleID,
-                                     topic: selectedTopic ?? linkedTopic(planID: linkedPlanID, cycleItemID: linkedCycleID),
-                                     executionContent: normalizedReflection(executionContent),
-                                     linkedTaskTitle: association?.taskTitle)
+                                     cycleItemID: cycleItemID ?? association?.cycleItemID)
         if let timing = session.focusTiming, now.timeIntervalSince(startedAt) >= timing.target {
             problem = "这轮专注已到时。可以调长专注时长，或用「补记已完成」保存。"
             return false
@@ -517,16 +482,15 @@ final class TimeManager: ObservableObject {
             return false
         }
         guard earlier < session.actualStart else {
-            problem = "请选择比原起点更早的时间。"
+            problem = "请填写比这轮原起点更早的时间。"
             return false
         }
         session.extendStart(to: earlier)
         if let timing = session.focusTiming, session.timer.elapsed(at: .now) >= timing.target {
-            problem = "补上这段时间后，这轮 \(timing.minutes) 分钟的专注已到时。请选择更晚的起点。"
+            problem = "补上这段后，本轮已达到设定时长。请选择更晚的起点。"
             return false
         }
         if let draft = focusReflectionDraft { session.reflection = normalizedReflection(draft) }
-        if let draft = focusExecutionDraft { session.executionContent = normalizedReflection(draft) }
         var next = log
         next.active = session
         guard saveLog(next) else { return false }
@@ -734,30 +698,21 @@ final class TimeManager: ObservableObject {
         guard let saved = cycleItem(withID: item.id) else { return }
         let now = Date.now
         let sameTitle = TaskTitle.key(saved.title)
-        let topicKey = saved.topic.map(TaskTitle.key)
-        let equivalentIDs = Set(equivalentItems.filter {
-            TaskTitle.key($0.title) == sameTitle && $0.topic.map(TaskTitle.key) == topicKey
-        }.map(\.id))
+        let equivalentIDs = Set(equivalentItems.filter { TaskTitle.key($0.title) == sameTitle }.map(\.id))
         let association = FocusPlanLink.forCycleItem(saved.id, at: now, plans: log.plans ?? [],
-                                                     matchingTitle: saved.title, matchingTopic: saved.topic,
-                                                     equivalentIDs: equivalentIDs)
+                                                     matchingTitle: saved.title, equivalentIDs: equivalentIDs)
         start(saved.category, title: saved.title, preset: selectedPreset,
-              planID: association.planID, cycleItemID: association.cycleItemID, startedAt: now, topic: saved.topic)
+              planID: association.planID, cycleItemID: association.cycleItemID, startedAt: now)
     }
 
-    private func matchingPlan(title: String, topic: String?, at date: Date) -> FocusPlanLink? {
-        FocusPlanLink.matching(title: title, topic: topic, at: date, plans: log.plans ?? [],
+    private func matchingPlan(title: String, at date: Date) -> FocusPlanLink? {
+        FocusPlanLink.matching(title: title, at: date, plans: log.plans ?? [],
                                dayItems: cyclePlanItems(for: .day, date: date))
     }
 
-    func linkedPlanTitle(planID: UUID?, cycleItemID: UUID?, taskTitle: String? = nil) -> String? {
+    func linkedPlanTitle(planID: UUID?, cycleItemID: UUID?) -> String? {
         planID.flatMap { id in log.plans?.first { $0.id == id }?.title }
-            ?? cycleItemID.flatMap { cycleItem(withID: $0)?.title } ?? taskTitle
-    }
-
-    private func linkedTopic(planID: UUID?, cycleItemID: UUID?) -> String? {
-        planID.flatMap { id in log.plans?.first { $0.id == id }?.topic }
-            ?? cycleItemID.flatMap { cycleItem(withID: $0)?.topic }
+            ?? cycleItemID.flatMap { cycleItem(withID: $0)?.title }
     }
 
     private func cycleItem(withID id: UUID) -> CyclePlanItem? {
@@ -777,7 +732,6 @@ final class TimeManager: ObservableObject {
             return false
         }
         updated.notes = item.notes.flatMap(normalizedReflection)
-        updated.topic = item.topic.flatMap(normalizedReflection)
         var items = cyclePlanItems(for: cycle, date: date)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = updated
@@ -832,7 +786,7 @@ final class TimeManager: ObservableObject {
     func draftTimeBlock(for itemID: UUID, in interval: DateInterval) -> WorkPlan? {
         guard let item = cycleItem(withID: itemID) else { return nil }
         return WorkPlan(title: item.title, category: item.category, start: interval.start, end: interval.end,
-                        notes: item.notes, cycleItemID: itemID, topic: item.topic)
+                        notes: item.notes, cycleItemID: itemID)
     }
 
     func savePlan(_ plan: WorkPlan) -> Bool {
@@ -844,7 +798,6 @@ final class TimeManager: ObservableObject {
         var updated = plan
         updated.category = currentCategory(plan.category)
         updated.notes = plan.notes.flatMap(normalizedReflection)
-        updated.topic = plan.topic.flatMap(normalizedReflection)
         if let existing {
             updated.reminderLink = existing.reminderLink
             updated.comparisonNote = existing.comparisonNote
@@ -996,21 +949,10 @@ final class TimeManager: ObservableObject {
     }
 
     var focusReflectionText: String { focusReflectionDraft ?? active?.reflection ?? "" }
-    var focusExecutionText: String { focusExecutionDraft ?? active?.executionContent ?? "" }
 
     func updateFocusReflectionDraft(_ text: String, startedAt start: Date) {
         guard active?.start == start else { return }
         focusReflectionDraft = text
-        scheduleFocusNotesSave()
-    }
-
-    func updateFocusExecutionDraft(_ text: String, startedAt start: Date) {
-        guard active?.start == start else { return }
-        focusExecutionDraft = text
-        scheduleFocusNotesSave()
-    }
-
-    private func scheduleFocusNotesSave() {
         focusReflectionSaveTask?.cancel()
         focusReflectionSaveTask = Task { [weak self] in
             do {
@@ -1026,12 +968,10 @@ final class TimeManager: ObservableObject {
     func saveFocusReflection() -> Bool {
         focusReflectionSaveTask?.cancel()
         focusReflectionSaveTask = nil
-        guard var current = active else { return true }
-        let note = normalizedReflection(focusReflectionText)
-        let execution = normalizedReflection(focusExecutionText)
-        guard current.reflection != note || current.executionContent != execution else { return true }
+        guard let draft = focusReflectionDraft, var current = active else { return true }
+        let note = normalizedReflection(draft)
+        guard current.reflection != note else { return true }
         current.reflection = note
-        current.executionContent = execution
         var next = log
         next.active = current
         return saveLog(next)
@@ -1041,7 +981,6 @@ final class TimeManager: ObservableObject {
         focusReflectionSaveTask?.cancel()
         focusReflectionSaveTask = nil
         focusReflectionDraft = nil
-        focusExecutionDraft = nil
     }
 
     func cancelFocus(startedAt start: Date) {
@@ -1090,9 +1029,7 @@ final class TimeManager: ObservableObject {
         }
         let activity = Activity(title: current.title, category: current.category, start: first.start, end: last.end,
                                 planID: current.planID, segments: spans.count > 1 ? spans : nil,
-                                reflection: normalizedReflection(focusReflectionText), cycleItemID: current.cycleItemID,
-                                topic: current.topic, executionContent: normalizedReflection(focusExecutionText),
-                                linkedTaskTitle: current.linkedTaskTitle)
+                                reflection: normalizedReflection(focusReflectionText), cycleItemID: current.cycleItemID)
         next.records.append(activity)
         queueReports(for: [activity], in: &next)
         guard saveLog(next) else { return }
@@ -1137,17 +1074,13 @@ final class TimeManager: ObservableObject {
     }
 
     @discardableResult
-    func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "",
-                 topic: String? = nil, executionContent: String = "") -> Bool {
+    func addPast(category: ActivityCategory, title: String, from start: Date, to end: Date, reflection: String = "") -> Bool {
         let category = currentCategory(category)
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let selectedTopic = topic.flatMap(normalizedReflection)
-        let association = matchingPlan(title: text, topic: selectedTopic, at: start)
+        let association = matchingPlan(title: text, at: start)
         let activity = Activity(title: text.isEmpty ? categoryName(category) : text, category: category, start: start, end: end,
                                 planID: association?.planID, reflection: normalizedReflection(reflection),
-                                cycleItemID: association?.cycleItemID,
-                                topic: selectedTopic ?? linkedTopic(planID: association?.planID, cycleItemID: association?.cycleItemID),
-                                executionContent: normalizedReflection(executionContent), linkedTaskTitle: association?.taskTitle)
+                                cycleItemID: association?.cycleItemID)
         guard validateRecordTime(activity) else { return false }
         var next = log
         next.records.append(activity)
@@ -1161,7 +1094,7 @@ final class TimeManager: ObservableObject {
     }
 
     func editRecord(_ original: Activity, category: ActivityCategory, title: String, from start: Date, to end: Date,
-                    reflection: String, topic: String?, executionContent: String) -> Bool {
+                    reflection: String) -> Bool {
         guard let index = log.records.firstIndex(where: { $0.id == original.id }),
               end > start, end <= .now else {
             problem = "请选择有效的起止时间。结束时间不能晚于现在。"
@@ -1173,14 +1106,6 @@ final class TimeManager: ObservableObject {
         edited.category = currentCategory(category)
         edited.title = text.isEmpty ? categoryName(edited.category) : text
         edited.reflection = normalizedReflection(reflection)
-        edited.topic = topic.flatMap(normalizedReflection)
-        edited.executionContent = normalizedReflection(executionContent)
-        if previous.linkedTaskTitle != nil, edited.topic != previous.topic,
-           let association = matchingPlan(title: previous.linkedTaskTitle ?? edited.title, topic: edited.topic, at: start) {
-            edited.planID = association.planID
-            edited.cycleItemID = association.cycleItemID
-            edited.linkedTaskTitle = association.taskTitle
-        }
         let timeChanged = start != previous.start || end != previous.end
         if timeChanged {
             edited.start = start
@@ -1197,11 +1122,10 @@ final class TimeManager: ObservableObject {
         if calendarChanged {
             edited.revision = max(.now, (previous.revision ?? .distantPast).addingTimeInterval(0.001))
             edited.previousRanges = (previous.previousRanges ?? []) + [FocusSpan(start: previous.start, end: previous.end)]
-        } else if edited.reflection == previous.reflection && edited.topic == previous.topic &&
-                    edited.executionContent == previous.executionContent {
+        } else if edited.reflection == previous.reflection {
             return true
         }
-        return commitRecordEdit(edited, at: index, timingChanged: calendarChanged, message: "已更新计时记录")
+        return commitRecordEdit(edited, at: index, timingChanged: calendarChanged)
     }
 
     @discardableResult
@@ -1233,11 +1157,9 @@ final class TimeManager: ObservableObject {
             return false
         }
         var record = log.records[index]
-        guard record.planID != planID || record.cycleItemID != plan?.cycleItemID || record.linkedTaskTitle != nil else { return true }
+        guard record.planID != planID || record.cycleItemID != plan?.cycleItemID else { return true }
         record.planID = planID
         record.cycleItemID = plan?.cycleItemID
-        record.topic = record.topic ?? plan?.topic
-        record.linkedTaskTitle = nil
         return commitRecordEdit(record, at: index, timingChanged: false,
                                 message: planID == nil ? "已解除计划关联" : "已关联计时与计划")
     }
@@ -1959,8 +1881,7 @@ final class TimeManager: ObservableObject {
                   let recorded = self.log.records.first(where: { $0.id == recordID }) else { return }
             self.beginTimer(ActiveActivity(title: recorded.title, category: recorded.category, start: .now,
                                            planID: recorded.planID, preset: previous.preset,
-                                           customTiming: previous.customTiming, cycleItemID: recorded.cycleItemID,
-                                           topic: recorded.topic, linkedTaskTitle: recorded.linkedTaskTitle))
+                                           customTiming: previous.customTiming, cycleItemID: recorded.cycleItemID))
         })
         if offerBreak {
             actions.startBreak = { [weak self] in

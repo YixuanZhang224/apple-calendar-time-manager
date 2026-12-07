@@ -182,9 +182,6 @@ struct ActiveActivity: Codable {
     var reflection: String?
     var customTiming: FocusTiming?
     var cycleItemID: UUID?
-    var topic: String?
-    var executionContent: String?
-    var linkedTaskTitle: String?
     var timer: FocusClock { clock ?? FocusClock(runningSince: start) }
     var focusTiming: FocusTiming? { customTiming ?? preset?.timing }
 
@@ -222,9 +219,6 @@ struct Activity: Identifiable, Codable {
     var calendarSourceID: String?
     var reflection: String?
     var cycleItemID: UUID?
-    var topic: String?
-    var executionContent: String?
-    var linkedTaskTitle: String?
 
     var spans: [FocusSpan] { segments ?? [FocusSpan(start: start, end: end)] }
     var elapsed: TimeInterval { spans.reduce(0) { $0 + $1.seconds } }
@@ -321,7 +315,6 @@ struct WorkPlan: Identifiable, Codable {
     var comparisonNote: String?
     var notes: String?
     var cycleItemID: UUID?
-    var topic: String?
 }
 
 struct CyclePlanItem: Identifiable, Codable {
@@ -329,7 +322,6 @@ struct CyclePlanItem: Identifiable, Codable {
     var title: String
     var category: ActivityCategory
     var notes: String?
-    var topic: String?
 }
 
 enum TaskTitle {
@@ -341,11 +333,11 @@ enum TaskTitle {
         String(folded(title).unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    static func groups<Item>(_ items: [Item], by title: (Item) -> String) -> [[Item]] {
-        let grouped = Dictionary(grouping: items) { key(title($0)) }
+    static func groups<Item>(_ items: [Item], by title: KeyPath<Item, String>) -> [[Item]] {
+        let grouped = Dictionary(grouping: items) { key($0[keyPath: title]) }
         var seen = Set<String>()
         return items.compactMap { item in
-            let name = key(title(item))
+            let name = key(item[keyPath: title])
             return seen.insert(name).inserted ? grouped[name] : nil
         }
     }
@@ -383,9 +375,8 @@ enum TaskTitle {
 struct FocusPlanLink: Equatable {
     let planID: UUID?
     let cycleItemID: UUID?
-    var taskTitle: String? = nil
 
-    static func matching(title: String, topic: String? = nil, at date: Date, plans: [WorkPlan],
+    static func matching(title: String, at date: Date, plans: [WorkPlan],
                          dayItems: [CyclePlanItem]) -> Self? {
         let key = TaskTitle.searchKey(title)
         guard !key.isEmpty else { return nil }
@@ -398,53 +389,34 @@ struct FocusPlanLink: Equatable {
         guard best > 0 else { return nil }
 
         let matchingBlocks = rankedBlocks.filter { $0.1 == best }.map(\.0)
-        var matchingItems = rankedItems.filter { $0.1 == best }.map(\.0)
+        let matchingItems = rankedItems.filter { $0.1 == best }.map(\.0)
         let taskNames = Set((matchingBlocks.map(\.title) + matchingItems.map(\.title)).map(TaskTitle.key))
         let owners = Set(matchingBlocks.map { $0.cycleItemID ?? $0.id } + matchingItems.map(\.id))
         guard taskNames.count == 1 || owners.count == 1 else { return nil }
 
         let itemIDs = Set(matchingItems.map(\.id))
-        var matchingSchedule = matchingBlocks.isEmpty
+        let matchingSchedule = matchingBlocks.isEmpty
             ? blocks.filter { $0.cycleItemID.map(itemIDs.contains) == true } : matchingBlocks
-        let topicsByItem = Dictionary(dayItems.compactMap { item in item.topic.map { (item.id, $0) } },
-                                      uniquingKeysWith: { first, _ in first })
-        func scheduledTopic(_ plan: WorkPlan) -> String? {
-            plan.topic ?? plan.cycleItemID.flatMap { topicsByItem[$0] }
-        }
-        let knownTopics = Set((matchingSchedule.compactMap(scheduledTopic) + matchingItems.compactMap(\.topic)).map(TaskTitle.key))
-        let task = matchingBlocks.first?.title ?? matchingItems.first?.title ?? title
-        if let chosen = topic.map(TaskTitle.key) ?? (knownTopics.count == 1 ? knownTopics.first : nil),
-           !knownTopics.isEmpty {
-            guard knownTopics.contains(chosen) else { return Self(planID: nil, cycleItemID: nil, taskTitle: task) }
-            matchingSchedule = matchingSchedule.filter { scheduledTopic($0).map(TaskTitle.key) == chosen }
-            matchingItems = matchingItems.filter { $0.topic.map(TaskTitle.key) == chosen }
-        } else if knownTopics.count > 1 {
-            return Self(planID: nil, cycleItemID: nil, taskTitle: task)
-        }
         if let block = closestBlock(in: matchingSchedule, at: date) {
-            return Self(planID: block.id, cycleItemID: block.cycleItemID ??
-                matchingItems.first { TaskTitle.key($0.title) == TaskTitle.key(block.title) }?.id)
+            return Self(planID: block.id, cycleItemID: block.cycleItemID ?? matchingItems.first?.id)
         }
         guard let item = matchingItems.first else { return nil }
-        return forCycleItem(item.id, at: date, plans: blocks, matchingTitle: item.title, matchingTopic: item.topic)
+        return forCycleItem(item.id, at: date, plans: blocks, matchingTitle: item.title)
     }
 
     static func forCycleItem(_ id: UUID, at date: Date, plans: [WorkPlan], matchingTitle: String? = nil,
-                             matchingTopic: String? = nil, equivalentIDs: Set<UUID> = []) -> Self {
+                             equivalentIDs: Set<UUID> = []) -> Self {
         let day = ReviewPeriod.day.interval(at: date)
         let ids = equivalentIDs.union([id])
         let blocks = plans.filter {
             $0.cycleItemID.map(ids.contains) == true && $0.start < day.end && $0.end > day.start
         }
         if blocks.isEmpty, let matchingTitle {
-            let named = matching(title: matchingTitle, topic: matchingTopic, at: date,
+            let named = matching(title: matchingTitle, at: date,
                                  plans: plans.filter { $0.cycleItemID == nil }, dayItems: [])
             return Self(planID: named?.planID, cycleItemID: id)
         }
-        let topicBlocks = matchingTopic.map { topic in
-            blocks.filter { $0.topic.map(TaskTitle.key) == TaskTitle.key(topic) }
-        } ?? blocks
-        let block = closestBlock(in: topicBlocks, at: date)
+        let block = closestBlock(in: blocks, at: date)
         return Self(planID: block?.id, cycleItemID: block?.cycleItemID ?? id)
     }
 
@@ -625,9 +597,6 @@ struct ActivityLog: Codable {
                 updated.reflection = records[index].reflection
                 updated.planID = records[index].planID
                 updated.cycleItemID = records[index].cycleItemID
-                updated.topic = records[index].topic
-                updated.executionContent = records[index].executionContent
-                updated.linkedTaskTitle = records[index].linkedTaskTitle
             }
             if let replacement = categorySettings?.deletedReplacements?[item.category.rawValue] {
                 updated.reassignCategory(replacement)
@@ -738,23 +707,6 @@ struct ReviewDay: Identifiable {
     var id: Date { date }
 }
 
-struct ReviewExecutionRound: Identifiable {
-    let record: Activity
-    let planID: UUID?
-    let spans: [FocusSpan]
-    var timings: [String] = []
-
-    var id: UUID { record.id }
-    var seconds: TimeInterval { spans.reduce(0) { $0 + $1.seconds } }
-
-    func timeLabel(includeDate: Bool) -> String {
-        let sameDay = localCalendar.isDate(record.start, inSameDayAs: record.end)
-        let start = calendarDate(record.start, format: includeDate || !sameDay ? "M-d HH:mm" : "HH:mm")
-        let end = calendarDate(record.end, format: sameDay ? "HH:mm" : "M-d HH:mm")
-        return "\(start)–\(end)"
-    }
-}
-
 struct ReviewPlanComparison: Identifiable {
     struct Entry: Identifiable {
         let record: Activity
@@ -762,25 +714,41 @@ struct ReviewPlanComparison: Identifiable {
         var id: UUID { record.id }
     }
 
-    enum Timing: String {
-        case before = "提前执行"
-        case during = "计划内执行"
-        case between = "规划时段之间"
-        case after = "计划后补做"
+    struct Execution: Identifiable {
+        enum Timing: String {
+            case before = "提前执行"
+            case during = "计划内执行"
+            case between = "规划时段之间"
+            case after = "计划后补做"
+        }
+
+        let record: Activity
+        let span: FocusSpan
+        let timing: Timing
+
+        var id: String { "\(record.id.uuidString)-\(span.start.timeIntervalSinceReferenceDate)" }
+
+        func timeLabel(for plan: WorkPlan, includeDate: Bool) -> String {
+            let calendar = localCalendar
+            let sameDay = calendar.isDate(span.start, inSameDayAs: plan.start)
+            let start = calendarDate(span.start, format: includeDate || !sameDay ? "yyyy-MM-dd HH:mm" : "HH:mm")
+            let end = calendarDate(span.end, format: calendar.isDate(span.start, inSameDayAs: span.end) ? "HH:mm" : "yyyy-MM-dd HH:mm")
+            return "\(start)–\(end)"
+        }
     }
 
     let plans: [WorkPlan]
     let windows: [DateInterval]
-    let rounds: [ReviewExecutionRound]
+    let linked: [Execution]
     let other: [Entry]
 
     var plan: WorkPlan { plans[0] }
     var id: UUID { plan.id }
     var planned: TimeInterval { windows.reduce(0) { $0 + $1.duration } }
-    var actual: TimeInterval { rounds.reduce(0) { $0 + $1.seconds } }
+    var actual: TimeInterval { linked.reduce(0) { $0 + $1.span.seconds } }
     var difference: String {
         let delta = actual - planned
-        if rounds.isEmpty { return "暂无关联计时" }
+        if linked.isEmpty { return "暂无关联计时" }
         if abs(delta) < 1 { return "与计划一致" }
         return "\(delta > 0 ? "多用" : "少用") \(durationText(abs(delta)))"
     }
@@ -789,10 +757,6 @@ struct ReviewPlanComparison: Identifiable {
         let format = includeDate ? "M-d HH:mm" : "HH:mm"
         let endFormat = localCalendar.isDate(block.start, inSameDayAs: block.end) ? format : "yyyy-MM-dd HH:mm"
         return "\(calendarDate(block.start, format: format))–\(calendarDate(block.end, format: endFormat))"
-    }
-
-    func rounds(for planID: UUID?) -> [ReviewExecutionRound] {
-        rounds.filter { $0.planID == planID }
     }
 }
 
@@ -876,23 +840,13 @@ struct ReviewSummary {
         (spansByRecord[record.id] ?? []).reduce(0) { $0 + $1.seconds }
     }
 
-    func executionRound(for record: Activity) -> ReviewExecutionRound {
-        .init(record: record, planID: record.planID, spans: spansByRecord[record.id] ?? [])
-    }
-
-    func cycleRounds(with plans: [WorkPlan], items: [CyclePlanItem]) -> [UUID: [ReviewExecutionRound]] {
+    func cycleDurations(with plans: [WorkPlan]) -> [UUID: TimeInterval] {
         let links = plans.compactMap { block in block.cycleItemID.map { (block.id, $0) } }
         let idsByBlock = Dictionary(links, uniquingKeysWith: { first, _ in first })
-        let itemIDs = Set(items.map(\.id))
-        let itemsByTask = Dictionary(grouping: items) { TaskTitle.key($0.title) }
-        return records.reduce(into: [:]) { rounds, record in
-            let sameTask = itemsByTask[TaskTitle.key(record.linkedTaskTitle ?? record.title), default: []]
-            let linkedID = record.planID.flatMap { idsByBlock[$0] } ?? record.cycleItemID
-            let sameTopic = sameTask.first { $0.topic.map(TaskTitle.key) == record.topic.map(TaskTitle.key) }
-            guard linkedID != nil || record.linkedTaskTitle != nil else { return }
-            let displayedID = linkedID.flatMap { itemIDs.contains($0) ? $0 : nil }
-                ?? sameTopic?.id ?? sameTask.first?.id
-            if let displayedID { rounds[displayedID, default: []].append(executionRound(for: record)) }
+        return records.reduce(into: [:]) { totals, record in
+            if let id = record.planID.flatMap({ idsByBlock[$0] }) ?? record.cycleItemID {
+                totals[id, default: 0] += duration(for: record)
+            }
         }
     }
 
@@ -903,19 +857,11 @@ struct ReviewSummary {
         }.sorted { $0.start < $1.start }
         guard !scheduled.isEmpty else { return [] }
         let planKeys = Dictionary(scheduled.map { ($0.id, TaskTitle.key($0.title)) }, uniquingKeysWith: { first, _ in first })
-        let titleKeys = Set(planKeys.values)
         let cycleBlocks = Dictionary(grouping: plans.filter { $0.cycleItemID != nil }, by: \.cycleItemID)
-        func blockID(for record: Activity) -> UUID? {
-            if let id = record.planID { return id }
-            guard let id = record.cycleItemID, let blocks = cycleBlocks[id] else { return nil }
-            return FocusPlanLink.forCycleItem(id, at: record.start, plans: blocks, matchingTopic: record.topic).planID
-        }
         func taskKey(for record: Activity) -> String? {
-            if let id = blockID(for: record) { return planKeys[id] }
-            guard record.start >= interval.start, record.start < interval.end,
-                  let title = record.linkedTaskTitle ?? (record.cycleItemID == nil ? nil : record.title) else { return nil }
-            let key = TaskTitle.key(title)
-            return titleKeys.contains(key) ? key : nil
+            if let id = record.planID { return planKeys[id] }
+            guard let id = record.cycleItemID, let blocks = cycleBlocks[id] else { return nil }
+            return FocusPlanLink.forCycleItem(id, at: record.start, plans: blocks).planID.flatMap { planKeys[$0] }
         }
         let linked = sourceRecords.filter { record in
             taskKey(for: record) != nil && filter.includes(record)
@@ -937,14 +883,11 @@ struct ReviewSummary {
             guard let first = group.first else { return nil }
             let key = TaskTitle.key(first.title)
             let windows = Self.plannedWindows(for: group)
-            let rounds = linkedByTask[key, default: []].map { record in
-                let spans = credited[record.id] ?? []
-                var seen = Set<String>()
-                let timings = record.spans.flatMap { span in
-                    Self.timings(for: span, in: windows).map(\.rawValue)
-                }.filter { seen.insert($0).inserted }
-                return ReviewExecutionRound(record: record, planID: blockID(for: record), spans: spans, timings: timings)
-            }.sorted { $0.record.start < $1.record.start }
+            let executions = linkedByTask[key, default: []].flatMap { record in
+                credited[record.id, default: []].flatMap {
+                    Self.executions(for: record, span: $0, in: windows)
+                }
+            }.sorted { $0.span.start < $1.span.start }
             let other = comparisonRecords.compactMap { record -> ReviewPlanComparison.Entry? in
                 guard taskKey(for: record) != key else { return nil }
                 let seconds = windows.reduce(0) { $0 + Self.duration(of: credited[record.id], in: $1) }
@@ -952,8 +895,8 @@ struct ReviewSummary {
                 return .init(record: record, seconds: seconds)
             }.sorted { $0.record.start < $1.record.start }
             guard !filter.notesOnly || group.contains(where: { $0.comparisonNote != nil })
-                    || !rounds.isEmpty || !other.isEmpty else { return nil }
-            return ReviewPlanComparison(plans: group, windows: windows, rounds: rounds, other: other)
+                    || !executions.isEmpty || !other.isEmpty else { return nil }
+            return ReviewPlanComparison(plans: group, windows: windows, linked: executions, other: other)
         }
     }
 
@@ -969,10 +912,13 @@ struct ReviewSummary {
         return windows
     }
 
-    private static func timings(for span: FocusSpan, in windows: [DateInterval]) -> [ReviewPlanComparison.Timing] {
-        var parts: [ReviewPlanComparison.Timing] = []
-        func append(_ start: Date, _ end: Date, _ timing: ReviewPlanComparison.Timing) {
-            if end > start { parts.append(timing) }
+    private static func executions(for record: Activity, span: FocusSpan,
+                                   in windows: [DateInterval]) -> [ReviewPlanComparison.Execution] {
+        var parts: [ReviewPlanComparison.Execution] = []
+        func append(_ start: Date, _ end: Date, _ timing: ReviewPlanComparison.Execution.Timing) {
+            if end > start {
+                parts.append(.init(record: record, span: FocusSpan(start: start, end: end), timing: timing))
+            }
         }
         var start = span.start
         for (index, window) in windows.enumerated() {
@@ -987,12 +933,10 @@ struct ReviewSummary {
         return parts
     }
 
-    func unplannedRecords(in plans: [WorkPlan], cycleItems: [CyclePlanItem] = []) -> [Activity] {
+    func unplannedRecords(in plans: [WorkPlan]) -> [Activity] {
         let planIDs = Set(plans.map(\.id))
-        let titles = Set((plans.map(\.title) + cycleItems.map(\.title)).map(TaskTitle.key))
         return records.filter { record in
-            record.cycleItemID == nil && !(record.planID.map(planIDs.contains) ?? false) &&
-                !(record.linkedTaskTitle.map { titles.contains(TaskTitle.key($0)) } ?? false)
+            record.cycleItemID == nil && !(record.planID.map(planIDs.contains) ?? false)
         }
     }
 
@@ -1134,23 +1078,6 @@ enum ReviewWriter {
         }
     }
 
-    private static func noteLines(_ note: String?, label: String, indent: String) -> [String] {
-        guard let note, !note.isEmpty else { return [] }
-        return ["", indent + "> **\(label)**", indent + ">"] +
-            reflectionQuote(note).map { indent + $0 } + [""]
-    }
-
-    private static func executionLines(_ round: ReviewExecutionRound, indent: String) -> [String] {
-        let record = round.record
-        let topic = record.topic.map { " · 本次主题 \(plain($0))" } ??
-            (record.linkedTaskTitle == nil ? "" : " · 主题待确认")
-        let timings = round.timings.isEmpty ? "" : " · " + round.timings.joined(separator: "、")
-        let text = "- \(round.timeLabel(includeDate: true)) · \(durationText(round.seconds))\(topic)\(timings)"
-        return [indent + text] +
-            noteLines(record.executionContent, label: "实际执行内容", indent: indent + "  ") +
-            noteLines(record.reflection, label: "执行心得", indent: indent + "  ")
-    }
-
     private static func render(_ summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan],
                                notesOnly: Bool = false, categorySettings: CategorySettings, periodSummary: String?,
                                cycleItems: [CyclePlanItem]) -> String {
@@ -1174,34 +1101,24 @@ enum ReviewWriter {
                 lines.append("| \(calendarDate(day.date)) | \(durationText(day.total)) | \(categories) |")
             }
         }
-        let comparisons = summary.comparisons(with: plans)
         if !cycleItems.isEmpty {
-            let execution = summary.cycleRounds(with: plans, items: cycleItems)
-            let comparedIDs = Set(comparisons.flatMap(\.rounds).map(\.id))
+            let execution = summary.cycleDurations(with: plans)
             lines += ["", "### \(PlanCycle(period).title)", ""]
             for group in TaskTitle.groups(cycleItems, by: \.title) {
                 guard let item = group.first else { continue }
                 let category = plain(categorySettings.name(for: item.category))
-                let rounds = group.flatMap { execution[$0.id, default: []] }.sorted { $0.record.start < $1.record.start }
-                let actual = rounds.reduce(0) { $0 + $1.seconds }
+                let actual = group.reduce(0) { $0 + execution[$1.id, default: 0] }
                 let spent = actual > 0 ? " · 本期实际 \(durationText(actual))" : ""
                 lines.append("- \(plain(item.title)) · \(category)\(spent)")
-                for item in group {
-                    if let topic = item.topic {
-                        lines.append("  - 本次主题 · \(plain(topic))")
-                        lines += noteLines(item.notes, label: "计划备注", indent: "    ")
-                    } else {
-                        lines += noteLines(item.notes, label: "计划备注", indent: "  ")
-                    }
-                }
-                for round in rounds where !comparedIDs.contains(round.id) {
-                    lines += executionLines(round, indent: "  ")
+                for notes in group.compactMap(\.notes) {
+                    lines += [""] + reflectionQuote(notes).map { "  " + $0 } + [""]
                 }
             }
         }
         if let periodSummary {
             lines += ["", "### \(period.summaryTitle)", ""] + reflectionQuote(periodSummary)
         }
+        let comparisons = summary.comparisons(with: plans)
         let format = period == .day ? "HH:mm" : "M-d HH:mm"
         if !comparisons.isEmpty {
             let actualLabel = notesOnly ? "有心得的关联计时" : "关联计时"
@@ -1210,39 +1127,34 @@ enum ReviewWriter {
                 let sortedCategories = Set(item.plans.map { categorySettings.name(for: $0.category) }).sorted()
                 let categories = sortedCategories.map(plain).joined(separator: "、")
                 let difference = notesOnly ? "" : " · \(item.difference)"
-                lines.append("- **\(plain(item.plan.title))** · \(categories) · 计划 \(durationText(item.planned)) · \(actualLabel) \(durationText(item.actual))\(difference)")
+                let time = item.plans.map { item.timeLabel(for: $0, includeDate: period != .day) }.joined(separator: "、")
+                lines.append("- \(time)　\(categories)　\(plain(item.plan.title)) · 计划 \(durationText(item.planned)) · \(actualLabel) \(durationText(item.actual))\(difference)")
                 for plan in item.plans {
-                    let time = item.timeLabel(for: plan, includeDate: period != .day)
-                    let rounds = item.rounds(for: plan.id)
-                    let actual = durationText(rounds.reduce(0) { $0 + $1.seconds })
-                    let topic = plan.topic.map { "本次主题 \(plain($0))" } ?? "未填写主题"
-                    lines.append("  - \(time) · \(topic) · 实际 \(actual)")
-                    lines += noteLines(plan.notes, label: "计划备注", indent: "    ")
-                    for round in rounds { lines += executionLines(round, indent: "    ") }
-                    lines += noteLines(plan.comparisonNote, label: "对比心得", indent: "    ")
+                    if let notes = plan.notes {
+                        let heading = item.plans.count == 1 ? "计划备注" : "计划备注 · \(item.timeLabel(for: plan, includeDate: period != .day))"
+                        lines += ["", "  > **\(heading)**", "  >"] + reflectionQuote(notes).map { "  " + $0 } + [""]
+                    }
                 }
-                let taskRounds = item.rounds(for: nil)
-                if !taskRounds.isEmpty {
-                    lines.append("  - 仅关联任务")
-                    for round in taskRounds { lines += executionLines(round, indent: "    ") }
+                for entry in item.linked {
+                    let time = entry.timeLabel(for: item.plan, includeDate: period != .day)
+                    lines.append("  - \(entry.timing.rawValue)　\(time)　\(plain(entry.record.title))　\(durationText(entry.span.seconds))")
                 }
                 for entry in item.other {
                     lines.append("  - 时段内的其他活动　\(plain(entry.record.title))　\(durationText(entry.seconds))")
                 }
+                for plan in item.plans {
+                    if let note = plan.comparisonNote, !note.isEmpty {
+                        let heading = item.plans.count == 1 ? "对比心得" : "对比心得 · \(item.timeLabel(for: plan, includeDate: period != .day))"
+                        lines += ["", "  > **\(heading)**", "  >"] + reflectionQuote(note).map { "  " + $0 } + [""]
+                    }
+                }
             }
         }
 
-        let unplanned = summary.unplannedRecords(in: plans, cycleItems: cycleItems)
+        let unplanned = summary.unplannedRecords(in: plans)
         if !unplanned.isEmpty {
             let total = unplanned.reduce(0) { $0 + summary.duration(for: $1) }
             lines += ["", "### 未关联计划", "", "\(unplanned.count) 段 · \(durationText(total))"]
-            for group in TaskTitle.groups(unplanned, by: \.title) {
-                guard let first = group.first else { continue }
-                let rounds = group.map { summary.executionRound(for: $0) }
-                let duration = durationText(rounds.reduce(0) { $0 + $1.seconds })
-                lines.append("- **\(plain(first.title))** · \(group.count) 轮 · \(duration)")
-                for round in rounds { lines += executionLines(round, indent: "  ") }
-            }
         }
         if !summary.records.isEmpty {
             let unplannedIDs = Set(unplanned.map(\.id))
@@ -1251,10 +1163,10 @@ enum ReviewWriter {
                 let start = max(record.start, summary.interval.start)
                 let end = min(record.end, summary.interval.end)
                 let link = unplannedIDs.contains(record.id) ? " · 未关联计划" : ""
-                let topic = record.topic.map { " · 本次主题 \(plain($0))" } ?? ""
-                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(categorySettings.name(for: record.category)))　\(plain(record.title)) · \(durationText(summary.duration(for: record)))\(topic)\(link)")
-                lines += noteLines(record.executionContent, label: "实际执行内容", indent: "  ")
-                lines += noteLines(record.reflection, label: "执行心得", indent: "  ")
+                lines.append("- \(calendarDate(start, format: format)) 至 \(calendarDate(end, format: format))　\(plain(categorySettings.name(for: record.category)))　\(plain(record.title)) · \(durationText(summary.duration(for: record)))\(link)")
+                if let note = record.reflection, !note.isEmpty {
+                    lines += ["", "  > **执行心得**", "  >"] + reflectionQuote(note).map { "  " + $0 } + [""]
+                }
             }
         }
         return (lines + ["", endMarker]).joined(separator: "\n")

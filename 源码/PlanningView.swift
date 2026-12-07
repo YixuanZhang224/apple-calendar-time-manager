@@ -842,10 +842,6 @@ struct CyclePlanItemDetails: View {
                 Text(item.title).font(.callout.weight(.medium))
                 Text(categoryName).font(.caption).foregroundStyle(.secondary)
             }
-            if let topic = item.topic {
-                Text(topic).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(compact ? 1 : nil)
-            }
             if let notes = item.notes {
                 Text(notes).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(compact ? 2 : nil)
@@ -885,7 +881,6 @@ private struct CyclePlanForm: View {
             Text(cycle.label(at: date)).foregroundStyle(.secondary)
             TaskTitleField(label: "计划名称", title: $item.title, history: manager.taskTitleHistory,
                            focusOnAppear: true, submit: save)
-            PlanTopicField(topic: $item.topic, history: manager.topicHistory(for: item.title), submit: save)
             Picker("类别", selection: $item.category) {
                 ForEach(manager.categoriesForEditing(item.category)) { Text(manager.categoryName($0)).tag($0) }
             }
@@ -1335,12 +1330,8 @@ private struct PlanningBlock: View {
             if showStartGrip { grip(gripHeight, action: resizeStart) }
             HStack(spacing: 3) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(height < 65 && plan.topic != nil ? "\(plan.title) · \(plan.topic ?? "")" : plan.title)
-                        .font(compact ? .caption2.weight(.semibold) : .callout.weight(.medium))
+                    Text(plan.title).font(compact ? .caption2.weight(.semibold) : .callout.weight(.medium))
                         .lineLimit(1)
-                    if height >= 65, let topic = plan.topic {
-                        Text(topic).font(.caption2).lineLimit(1).foregroundStyle(.secondary)
-                    }
                     if height >= 50 {
                         Text(planningTime(DateInterval(start: plan.start, end: plan.end)))
                             .font(.caption2.monospacedDigit()).lineLimit(1).foregroundStyle(.secondary)
@@ -1367,8 +1358,7 @@ private struct PlanningBlock: View {
         .overlay(alignment: .leading) {
             Capsule().fill(tint).frame(width: 3).allowsHitTesting(false)
         }
-        .help([plan.title, plan.topic, planningTime(DateInterval(start: plan.start, end: plan.end))]
-            .compactMap { $0 }.joined(separator: " · "))
+        .help("\(plan.title) · \(planningTime(DateInterval(start: plan.start, end: plan.end)))")
         .contextMenu {
             Button("编辑计划", action: open)
             Button("开始计时", action: start).disabled(!canStart)
