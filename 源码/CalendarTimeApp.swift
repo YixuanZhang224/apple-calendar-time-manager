@@ -407,6 +407,7 @@ private struct MainView: View {
                 }
             } else if screen == .review {
                 ReviewView(manager: manager, edit: { editingRecord = $0 },
+                           editPlan: { editingPlan = $0 },
                            delete: { pendingDeletion = .record($0) })
             } else {
                 ScrollViewReader { proxy in
@@ -563,7 +564,9 @@ private struct MainView: View {
                 }
             }
             HStack(spacing: 8) {
+                planDayButton(-1, icon: "chevron.left", label: "前一天")
                 PlanningDatePicker(label: "计划日期", selection: $planDay)
+                planDayButton(1, icon: "chevron.right", label: "后一天")
                 Button("今天") { planDay = .now }.buttonStyle(.borderless)
             }
             ForEach(plans) { plan in
@@ -627,6 +630,19 @@ private struct MainView: View {
         }
         .padding(16)
         .cardBackground()
+    }
+
+    private func planDayButton(_ direction: Int, icon: String, label: String) -> some View {
+        Button {
+            if let date = localCalendar.date(byAdding: .day, value: direction, to: planDay) {
+                planDay = date
+            }
+        } label: {
+            Image(systemName: icon).frame(width: 18, height: 20)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(label)
+        .help(label)
     }
 
     private var remindersCard: some View {
@@ -1541,6 +1557,7 @@ private struct ReviewView: View {
 
     @ObservedObject var manager: TimeManager
     let edit: (Activity) -> Void
+    let editPlan: (WorkPlan) -> Void
     let delete: (Activity) -> Void
     @AppStorage("reviewCategorySelection") private var categorySelection = Data()
     @AppStorage("reviewCategoryScope") private var storedCategoryScope = ""
@@ -1551,6 +1568,7 @@ private struct ReviewView: View {
     @State private var showingCategories = false
     @State private var editingReflection: UUID?
     @State private var hoveredSection: Section?
+    @State private var highlightedRecord: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var customCategories: Set<ActivityCategory>? {
@@ -1620,8 +1638,17 @@ private struct ReviewView: View {
                         PeriodSummaryCard(manager: manager, period: period, date: date)
                             .id(Section.summary)
                         if hasComparison {
-                            planComparison(plans, unplanned: unplanned, detail: detail, singleDay: singleDay)
-                                .id(Section.comparison)
+                            planComparison(plans, unplanned: unplanned, detail: detail, singleDay: singleDay) { record in
+                                if detail.records.contains(where: { $0.id == record.id }) {
+                                    highlightedRecord = record.id
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                        proxy.scrollTo(record.id, anchor: .center)
+                                    }
+                                } else {
+                                    edit(record)
+                                }
+                            }
+                            .id(Section.comparison)
                         }
                         if hasTimeline {
                             timeline(detail, unplanned: Set(unplanned.map(\.id)), singleDay: singleDay)
@@ -1845,83 +1872,156 @@ private struct ReviewView: View {
     }
 
     private func planComparison(_ plans: [ReviewPlanComparison], unplanned: [Activity],
-                                detail: ReviewSummary, singleDay: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+                                detail: ReviewSummary, singleDay: Bool,
+                                openRecord: @escaping (Activity) -> Void) -> some View {
+        let scale = max(plans.map { max($0.planned, $0.actual) }.max() ?? 0, 1)
+        return VStack(alignment: .leading, spacing: 12) {
             Text("计划与实际").font(.headline)
             ForEach(plans) { item in
-                let times = item.plans.map { item.timeLabel(for: $0, includeDate: !singleDay) }.joined(separator: " · ")
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 7) {
-                        CategoryDot(category: item.plan.category)
-                        Text(item.plan.title).font(.subheadline.weight(.medium))
-                        Text(item.plans.count == 1 ? times : "\(item.plans.count) 个规划时段")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    if item.plans.count > 1 {
-                        Text(times).font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2).help(times)
-                    }
-                    ForEach(item.plans) { block in
-                        if let notes = block.notes {
-                            Text(item.plans.count == 1 ? "计划备注" : "计划备注 · \(item.timeLabel(for: block, includeDate: !singleDay))")
-                                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                            Text(notes).font(.callout).textSelection(.enabled)
+                if item.id != plans.first?.id { Divider() }
+                DisclosureGroup {
+                    comparisonDetails(item, singleDay: singleDay, openRecord: openRecord)
+                } label: {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 7) {
+                            CategoryDot(category: item.plan.category)
+                            Text(item.plan.title).font(.subheadline.weight(.semibold)).lineLimit(1).help(item.plan.title)
+                            Spacer(minLength: 4)
+                            if !notesOnly {
+                                Text(item.difference).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
                         }
+                        let color = Color(nsColor: colorForCategory(item.plan.category))
+                        comparisonBar("计划", duration: item.planned, scale: scale, color: .secondary.opacity(0.52))
+                        comparisonBar(notesOnly ? "有心得" : "实际", duration: item.actual, scale: scale, color: color)
                     }
-                    HStack(alignment: .top, spacing: 20) {
-                        planMetric("计划时长", durationText(item.planned))
-                        planMetric(notesOnly ? "有执行心得的实际时长" : "实际时长", durationText(item.actual))
-                        if !notesOnly { planMetric("差异", item.difference) }
-                    }
-                    .padding(.vertical, 5)
-                    ForEach(item.linked) { entry in
-                        let time = entry.timeLabel(for: item.plan, includeDate: !singleDay)
-                        Text("\(entry.timing.rawValue) · \(time)　\(entry.record.title) · \(durationText(entry.span.seconds))")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(item.other) { entry in
-                        Text("时段内的其他活动　\(entry.record.title) · \(durationText(entry.seconds))")
-                            .foregroundStyle(.secondary)
-                    }
-                    let withNotes = item.plans.filter { $0.comparisonNote != nil }
-                    ForEach(withNotes.isEmpty ? [item.plan] : withNotes) { block in
-                        if withNotes.count > 1 {
-                            Text(item.timeLabel(for: block, includeDate: !singleDay)).font(.caption).foregroundStyle(.secondary)
-                        }
-                        PlanComparisonNote(plan: block) { manager.savePlanComparison($0, for: block.id) }
-                            .padding(.top, 3)
-                    }
-                    if item.id != plans.last?.id { Divider().padding(.top, 6) }
                 }
             }
             if !unplanned.isEmpty {
                 if !plans.isEmpty { Divider() }
                 let total = unplanned.reduce(0) { $0 + detail.duration(for: $1) }
-                Text("未关联计划 · \(unplanned.count) 段 · \(durationText(total))")
-                    .font(.callout).foregroundStyle(.secondary)
+                DisclosureGroup {
+                    ForEach(unplanned) { record in
+                        let start = max(record.start, detail.interval.start)
+                        let time = calendarDate(start, format: singleDay ? "HH:mm" : "M-d HH:mm")
+                        comparisonRecordLink(record, title: "\(time) · \(record.title)",
+                                             seconds: detail.duration(for: record), open: openRecord)
+                    }
+                    .padding(.top, 5)
+                } label: {
+                    Text("未关联计划 · \(unplanned.count) 段 · \(durationText(total))")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(16).cardBackground()
     }
 
-    private func planMetric(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.callout.weight(.semibold)).monospacedDigit()
+    private func comparisonBar(_ label: String, duration: TimeInterval,
+                               scale: TimeInterval, color: Color) -> some View {
+        HStack(spacing: 9) {
+            Text(label).foregroundStyle(.secondary).frame(width: 42, alignment: .leading)
+            GeometryReader { geometry in
+                Capsule().fill(.quaternary)
+                Capsule().fill(color)
+                    .frame(width: geometry.size.width * duration / scale)
+            }
+            .frame(height: 8)
+            .accessibilityHidden(true)
+            Text(durationText(duration)).fontWeight(.medium).monospacedDigit()
+                .frame(width: 108, alignment: .trailing)
         }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func comparisonDetails(_ item: ReviewPlanComparison, singleDay: Bool,
+                                   openRecord: @escaping (Activity) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(item.plans) { block in
+                VStack(alignment: .leading, spacing: 6) {
+                    let time = item.timeLabel(for: block, includeDate: !singleDay)
+                    Button {
+                        editPlan(block)
+                    } label: {
+                        Label("查看规划 · \(time)", systemImage: "arrow.up.right")
+                    }
+                    .font(.caption.monospacedDigit())
+                    .buttonStyle(.borderless)
+                    .help("打开原规划")
+                    if let notes = block.notes {
+                        Text("计划备注").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        Text(notes).font(.callout).textSelection(.enabled)
+                    }
+                    PlanComparisonNote(plan: block) { manager.savePlanComparison($0, for: block.id) }
+                }
+            }
+            if !item.linked.isEmpty {
+                Divider()
+                Text("关联计时").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(item.linked) { entry in
+                    let time = entry.timeLabel(for: item.plan, includeDate: !singleDay)
+                    let title = entry.record.title == item.plan.title ? "" : " · \(entry.record.title)"
+                    comparisonRecordLink(entry.record, title: "\(entry.timing.rawValue) · \(time)\(title)",
+                                         seconds: entry.span.seconds, open: openRecord)
+                }
+            }
+            if !item.other.isEmpty {
+                Divider()
+                Text("时段内的其他活动").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(item.other) { entry in
+                    comparisonRecordLink(entry.record, title: entry.record.title,
+                                         seconds: entry.seconds, open: openRecord)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 6))
+        .padding(.vertical, 4)
+    }
+
+    private func comparisonRecordLink(_ record: Activity, title: String, seconds: TimeInterval,
+                                      open: @escaping (Activity) -> Void) -> some View {
+        Button {
+            open(record)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "arrow.up.right")
+                Text(title).multilineTextAlignment(.leading)
+                Spacer(minLength: 6)
+                Text(durationText(seconds)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .font(.callout)
+        .buttonStyle(.borderless)
+        .help("跳到计时记录")
     }
 
     private func timeline(_ detail: ReviewSummary, unplanned: Set<UUID>, singleDay: Bool) -> some View {
         LazyVStack(alignment: .leading, spacing: 12) {
             Text("时间轴").font(.headline)
             ForEach(detail.records) { record in
-                if !singleDay {
-                    Text(calendarDate(max(record.start, detail.interval.start), format: "M 月 d 日"))
-                        .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !singleDay {
+                        Text(calendarDate(max(record.start, detail.interval.start), format: "M 月 d 日"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    ActivityRow(manager: manager, record: record, interval: detail.interval,
+                                editingReflection: $editingReflection, creditedDuration: detail.duration(for: record),
+                                showsUnplanned: unplanned.contains(record.id), edit: { edit(record) },
+                                delete: { delete(record) })
                 }
-                ActivityRow(manager: manager, record: record, interval: detail.interval,
-                            editingReflection: $editingReflection, creditedDuration: detail.duration(for: record),
-                            showsUnplanned: unplanned.contains(record.id), edit: { edit(record) },
-                            delete: { delete(record) })
+                .background {
+                    if highlightedRecord == record.id {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.accentColor.opacity(0.1))
+                            .padding(-6)
+                    }
+                }
+                .id(record.id)
             }
         }
         .padding(16).cardBackground()
@@ -2113,6 +2213,8 @@ private struct PeriodSummaryCard: View {
             if let note {
                 Text(note).font(.callout).textSelection(.enabled)
             }
+            PeriodSummaryReferences(period: period, date: date, summaries: manager.log.periodSummaries ?? [:])
+                .id(period.summaryKey(at: date))
         }
         .padding(16)
         .cardBackground()
@@ -2122,8 +2224,75 @@ private struct PeriodSummaryCard: View {
     }
 }
 
+private struct PeriodSummaryReferences: View {
+    let period: ReviewPeriod
+    let date: Date
+    let summaries: [String: String]
+    var previewHeight: CGFloat? = nil
+    @State private var expanded = false
+    @State private var selectedDate: Date?
+
+    var body: some View {
+        if let referencePeriod = period.summaryReferencePeriod {
+            let references = Array(period.summaryReferences(at: date, in: summaries).reversed())
+            let selection = references.first { $0.id == selectedDate }
+            let visible = selection.map { [$0] } ?? references
+            DisclosureGroup("查看\(referencePeriod.summaryTitle)", isExpanded: $expanded) {
+                if !references.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if references.count > 1 {
+                            Picker(referencePeriod == .day ? "日期" : "周次", selection: Binding(
+                                get: { selection?.id }, set: { selectedDate = $0 }
+                            )) {
+                                Text(referencePeriod == .day ? "全部日期" : "全部周次").tag(nil as Date?)
+                                ForEach(references) { reference in
+                                    Text(referencePeriod.label(at: reference.date)).tag(Optional(reference.id))
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        if let previewHeight {
+                            ViewThatFits(in: .vertical) {
+                                referenceList(visible, period: referencePeriod)
+                                ScrollView { referenceList(visible, period: referencePeriod) }
+                            }
+                            .frame(maxHeight: previewHeight, alignment: .topLeading)
+                        } else {
+                            referenceList(visible, period: referencePeriod)
+                        }
+                    }
+                    .padding(.top, 6)
+                } else {
+                    Text("本\(period.rawValue)还没有\(referencePeriod.summaryTitle)。")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                }
+            }
+            .font(.callout)
+        }
+    }
+
+    private func referenceList(_ references: [PeriodSummaryReference], period: ReviewPeriod) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(references) { reference in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(period.label(at: reference.date))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(reference.note)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 private struct PeriodSummaryEditor: View {
-    let manager: TimeManager
+    @ObservedObject var manager: TimeManager
     let period: ReviewPeriod
     let date: Date
     let initialNote: String
@@ -2144,8 +2313,10 @@ private struct PeriodSummaryEditor: View {
             Text(period.summaryTitle).font(.title3.weight(.semibold))
             Text(period.label(at: date)).font(.callout).foregroundStyle(.secondary)
             NoteTextArea(initialText: initialNote, label: "\(period.summaryTitle)内容") { draft = $0 }
-                .frame(minHeight: 175)
+                .frame(height: 175)
                 .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+            PeriodSummaryReferences(period: period, date: date, summaries: manager.log.periodSummaries ?? [:],
+                                    previewHeight: 180)
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red)
             }
@@ -2166,7 +2337,7 @@ private struct PeriodSummaryEditor: View {
             }
         }
         .padding(20)
-        .frame(width: 500, height: 300)
+        .frame(width: 500)
     }
 }
 

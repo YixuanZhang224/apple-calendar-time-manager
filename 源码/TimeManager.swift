@@ -723,7 +723,8 @@ final class TimeManager: ObservableObject {
         log.cyclePlans?[cycle.key(at: date)] ?? []
     }
 
-    func saveCyclePlanItem(_ item: CyclePlanItem, for cycle: PlanCycle, date: Date) -> Bool {
+    func saveCyclePlanItem(_ item: CyclePlanItem, for cycle: PlanCycle, date: Date,
+                           executionTime: DateInterval? = nil, editingBlockID: UUID? = nil) -> Bool {
         var updated = item
         updated.category = currentCategory(item.category)
         updated.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -733,12 +734,36 @@ final class TimeManager: ObservableObject {
         }
         updated.notes = item.notes.flatMap(normalizedReflection)
         var items = cyclePlanItems(for: cycle, date: date)
+        let originalItem = items.first { $0.id == item.id }
+        var scheduledBlock: WorkPlan?
+        if let executionTime {
+            guard executionTime.duration > 0 else {
+                problem = "结束时间须晚于开始时间。"
+                return false
+            }
+            let existing = editingBlockID.flatMap { id in
+                plans.first { $0.id == id && $0.cycleItemID == item.id }
+            }
+            guard editingBlockID == nil || existing != nil else {
+                problem = "执行时段已变更，请重新打开计划。"
+                return false
+            }
+            var block = existing ?? WorkPlan(title: updated.title, category: updated.category,
+                                             start: executionTime.start, end: executionTime.end,
+                                             notes: updated.notes, cycleItemID: updated.id)
+            block.start = executionTime.start
+            block.end = executionTime.end
+            if originalItem?.title != updated.title { block.title = updated.title }
+            if originalItem?.category != updated.category { block.category = updated.category }
+            if originalItem?.notes != updated.notes { block.notes = updated.notes }
+            scheduledBlock = block
+        }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = updated
         } else {
             items.append(updated)
         }
-        return commitCyclePlan(items, for: cycle, date: date, status: "已保存\(cycle.title)")
+        return commitCyclePlan(items, for: cycle, date: date, status: "已保存\(cycle.title)", scheduledBlock: scheduledBlock)
     }
 
     func deleteCyclePlanItem(_ item: CyclePlanItem, from cycle: PlanCycle, date: Date) -> Bool {
@@ -749,12 +774,18 @@ final class TimeManager: ObservableObject {
     }
 
     private func commitCyclePlan(_ items: [CyclePlanItem], for cycle: PlanCycle, date: Date,
-                                 status message: String, removingLinkTo removedID: UUID? = nil) -> Bool {
+                                 status message: String, removingLinkTo removedID: UUID? = nil,
+                                 scheduledBlock: WorkPlan? = nil) -> Bool {
         let key = cycle.key(at: date)
         var next = log
         var allItems = next.cyclePlans ?? [:]
         allItems[key] = items.isEmpty ? nil : items
         next.cyclePlans = allItems.isEmpty ? nil : allItems
+        if let scheduledBlock {
+            let previous = next.plans?.first { $0.id == scheduledBlock.id }
+            next.plans = (next.plans ?? []).filter { $0.id != scheduledBlock.id } + [scheduledBlock]
+            queueReports(for: [], affectingPlans: [previous, scheduledBlock].compactMap { $0 }, in: &next)
+        }
         if let removedID {
             let affected = next.records.filter { $0.cycleItemID == removedID }
             if let blocks = next.plans {

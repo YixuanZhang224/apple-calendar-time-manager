@@ -614,6 +614,12 @@ struct ActivityLog: Codable {
     }
 }
 
+struct PeriodSummaryReference: Identifiable {
+    let date: Date
+    let note: String
+    var id: Date { date }
+}
+
 enum ReviewPeriod: String, CaseIterable, Codable, Identifiable {
     case day = "日"
     case week = "周"
@@ -635,8 +641,32 @@ enum ReviewPeriod: String, CaseIterable, Codable, Identifiable {
 
     var summaryTitle: String { "每\(rawValue)总结" }
 
+    var summaryReferencePeriod: ReviewPeriod? {
+        switch self {
+        case .day: return nil
+        case .week: return .day
+        case .month: return .week
+        }
+    }
+
     func summaryKey(at date: Date) -> String {
         "\(rawValue)|\(calendarDate(interval(at: date).start))"
+    }
+
+    func summaryReferences(at date: Date, in summaries: [String: String]) -> [PeriodSummaryReference] {
+        guard let referencePeriod = summaryReferencePeriod, !summaries.isEmpty else { return [] }
+        let range = interval(at: date)
+        var referenceRange = referencePeriod.interval(at: range.start)
+        var references: [PeriodSummaryReference] = []
+        while referenceRange.start < range.end, referenceRange.duration > 0 {
+            let start = referenceRange.start
+            if let note = summaries[referencePeriod.summaryKey(at: start)],
+               !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                references.append(PeriodSummaryReference(date: start, note: note))
+            }
+            referenceRange = referencePeriod.interval(at: referenceRange.end)
+        }
+        return references.reversed()
     }
 
     func label(at date: Date) -> String {

@@ -229,7 +229,10 @@ struct PlanningView: View {
         .onReceive(manager.$plannedEvents) { _ in refreshCalendar() }
         .sheet(isPresented: $addingReminder) { ReminderForm(manager: manager) }
         .sheet(item: $cycleDraft) { request in
-            CyclePlanForm(manager: manager, cycle: request.cycle, date: request.date, item: request.item)
+            CyclePlanForm(manager: manager, cycle: request.cycle, date: request.date, item: request.item,
+                          defaultSlot: defaultSlot) {
+                if !showsPlanning { content = .combined }
+            }
         }
         .alert("删除计划条目？", isPresented: Binding(
             get: { cycleDeletion != nil }, set: { if !$0 { cycleDeletion = nil } }
@@ -872,8 +875,33 @@ private struct CyclePlanForm: View {
     let cycle: PlanCycle
     let date: Date
     @State var item: CyclePlanItem
+    private let editingBlockID: UUID?
+    private let hasMultipleBlocks: Bool
+    private let didSchedule: () -> Void
+    @State private var schedulesExecution: Bool
+    @State private var executionStart: Date
+    @State private var executionEnd: Date
     @Environment(\.dismiss) private var dismiss
-    private var canSave: Bool { !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSave: Bool {
+        !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (!schedulesExecution || executionEnd > executionStart)
+    }
+
+    init(manager: TimeManager, cycle: PlanCycle, date: Date, item: CyclePlanItem, defaultSlot: DateInterval,
+         didSchedule: @escaping () -> Void) {
+        self.manager = manager
+        self.cycle = cycle
+        self.date = date
+        self.didSchedule = didSchedule
+        _item = State(initialValue: item)
+        let blocks = manager.cyclePlanSchedule[item.id, default: []]
+        let existing = cycle != .year && blocks.count == 1 ? blocks.first : nil
+        editingBlockID = existing?.id
+        hasMultipleBlocks = blocks.count > 1
+        _schedulesExecution = State(initialValue: existing != nil)
+        _executionStart = State(initialValue: existing?.start ?? defaultSlot.start)
+        _executionEnd = State(initialValue: existing?.end ?? defaultSlot.end)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -883,6 +911,17 @@ private struct CyclePlanForm: View {
                            focusOnAppear: true, submit: save)
             Picker("类别", selection: $item.category) {
                 ForEach(manager.categoriesForEditing(item.category)) { Text(manager.categoryName($0)).tag($0) }
+            }
+            if cycle != .year, editingBlockID == nil {
+                Toggle(hasMultipleBlocks ? "另排执行时段" : "安排执行时间", isOn: $schedulesExecution)
+                    .toggleStyle(.checkbox)
+            }
+            if schedulesExecution {
+                DatePicker("执行开始", selection: $executionStart, displayedComponents: [.date, .hourAndMinute])
+                DatePicker("执行结束", selection: $executionEnd, displayedComponents: [.date, .hourAndMinute])
+                if executionEnd <= executionStart {
+                    Text("结束时间须晚于开始时间。").font(.caption).foregroundStyle(.secondary)
+                }
             }
             PlanNotesField(notes: $item.notes)
             HStack {
@@ -894,11 +933,22 @@ private struct CyclePlanForm: View {
             }
         }
         .padding(20).frame(width: 400)
+        .environment(\.calendar, localCalendar)
+        .environment(\.timeZone, localCalendar.timeZone)
+        .onChange(of: executionStart) { previous, current in
+            let duration = executionEnd.timeIntervalSince(previous)
+            if duration > 0 { executionEnd = current.addingTimeInterval(duration) }
+        }
     }
 
     private func save() {
         guard canSave else { return }
-        if manager.saveCyclePlanItem(item, for: cycle, date: date) { dismiss() }
+        let executionTime = schedulesExecution ? DateInterval(start: executionStart, end: executionEnd) : nil
+        if manager.saveCyclePlanItem(item, for: cycle, date: date, executionTime: executionTime,
+                                     editingBlockID: editingBlockID) {
+            if executionTime != nil { didSchedule() }
+            dismiss()
+        }
     }
 }
 
