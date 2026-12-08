@@ -1063,13 +1063,16 @@ struct CategoryPicker: View {
     let choices: [ActivityCategory]
     var selection: ActivityCategory?
     var label = "分类"
+    var allowsCreation = false
+    var presentation: Binding<Bool>?
     let select: (ActivityCategory) -> Void
     @State private var showingChoices = false
+    private var isPresented: Binding<Bool> { presentation ?? $showingChoices }
 
     var body: some View {
         let name = selection.map(manager.categoryName) ?? "选择分类"
         Button {
-            showingChoices.toggle()
+            isPresented.wrappedValue.toggle()
         } label: {
             HStack(spacing: 6) {
                 if let selection { CategoryDot(category: selection) }
@@ -1088,10 +1091,11 @@ struct CategoryPicker: View {
         .accessibilityLabel(label)
         .accessibilityValue(name)
         .help("搜索并选择分类 · \(name)")
-        .popover(isPresented: $showingChoices, arrowEdge: .bottom) {
-            CategorySearchField(manager: manager, choices: choices, selection: selection) { category in
+        .popover(isPresented: isPresented, arrowEdge: .bottom) {
+            CategorySearchField(manager: manager, choices: choices, selection: selection,
+                                allowsCreation: allowsCreation) { category in
                 select(category)
-                showingChoices = false
+                isPresented.wrappedValue = false
             }
             .padding(8)
             .frame(width: 220)
@@ -1104,20 +1108,35 @@ private struct CategorySearchField: View {
     let choices: [ActivityCategory]
     var selection: ActivityCategory?
     var action = "选择"
+    var allowsCreation = false
     let select: (ActivityCategory) -> Void
 
-    @FocusState private var focused: Bool
+    private enum Field { case search, newName }
+
+    @ScaledMetric(relativeTo: .callout) private var rowHeight = 24.0
+    @FocusState private var focused: Field?
+    @State private var creating = false
+    @State private var newName = ""
+    @State private var creationError: String?
     @State private var query = ""
     @State private var highlighted: Int?
 
     var body: some View {
+        if creating {
+            creationForm
+        } else {
+            search
+        }
+    }
+
+    private var search: some View {
         let isBlank = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let suggestions = CategorySearch.suggestions(for: query, in: choices, name: manager.categoryName, limit: 6)
-        VStack(alignment: .leading, spacing: 5) {
+        let suggestions = CategorySearch.suggestions(for: query, in: choices, name: manager.categoryName)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                 TextField("搜索分类", text: $query)
-                    .labelsHidden().textFieldStyle(.plain).focused($focused)
+                    .labelsHidden().textFieldStyle(.plain).focused($focused, equals: .search)
                     .onKeyPress(.downArrow) {
                         guard !suggestions.isEmpty else { return .ignored }
                         highlighted = min((highlighted ?? -1) + 1, suggestions.count - 1)
@@ -1136,9 +1155,10 @@ private struct CategorySearchField: View {
                     .onSubmit {
                         if let category = submittedCategory(suggestions, isBlank: isBlank) { pick(category) }
                     }
+                    .submitScope()
                     .onChange(of: query) { _, _ in highlighted = nil }
                 if !isBlank {
-                    Button { query = ""; focused = true } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { query = ""; focused = .search } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                         .accessibilityLabel("清除搜索")
                 }
@@ -1147,7 +1167,35 @@ private struct CategorySearchField: View {
             .padding(6)
             .background(.quaternary.opacity(0.65), in: .rect(cornerRadius: 5))
             if !suggestions.isEmpty {
-                VStack(alignment: .leading, spacing: 1) {
+                results(suggestions, isBlank: isBlank)
+            } else if !isBlank {
+                Text("没有匹配的分类").font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+            }
+            if allowsCreation {
+                Divider()
+                Button {
+                    newName = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    creationError = nil
+                    creating = true
+                } label: {
+                    Label("新建分类…", systemImage: "plus")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6)
+                        .frame(height: rowHeight)
+                        .contentShape(Rectangle())
+                }
+                .font(.callout)
+                .buttonStyle(.plain)
+            }
+        }
+        .onAppear { focused = .search }
+    }
+
+    private func results(_ suggestions: [ActivityCategory], isBlank: Bool) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(suggestions.enumerated()), id: \.element) { index, category in
                         Button { pick(category) } label: {
                             HStack(spacing: 6) {
@@ -1164,7 +1212,8 @@ private struct CategorySearchField: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .padding(.horizontal, 6)
+                            .frame(height: rowHeight)
                             .background((highlighted ?? (isBlank ? nil : 0)) == index
                                             ? Color.accentColor.opacity(0.14) : Color.clear,
                                         in: .rect(cornerRadius: 4))
@@ -1173,15 +1222,59 @@ private struct CategorySearchField: View {
                         .buttonStyle(.plain)
                         .focusable(false)
                         .accessibilityLabel("\(action)分类 \(manager.categoryName(category))")
+                        .id(category)
                     }
                 }
-                .font(.callout)
-            } else if !isBlank {
-                Text("没有匹配的分类").font(.caption).foregroundStyle(.secondary)
-                    .padding(.horizontal, 6).padding(.vertical, 4)
+            }
+            .scrollIndicators(suggestions.count > 6 ? .visible : .hidden)
+            .frame(height: rowHeight * CGFloat(min(suggestions.count, 6)))
+            .onChange(of: highlighted) { _, index in
+                if let index, suggestions.indices.contains(index) {
+                    proxy.scrollTo(suggestions[index])
+                }
+            }
+            .onChange(of: suggestions) { _, updated in
+                if let first = updated.first { proxy.scrollTo(first, anchor: .top) }
             }
         }
-        .onAppear { focused = true }
+        .font(.callout)
+    }
+
+    private var creationForm: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("新建分类").font(.callout.weight(.semibold))
+            TextField("分类名称", text: $newName)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused, equals: .newName)
+                .onKeyPress(.return) {
+                    saveNewCategory()
+                    return .handled
+                }
+                .onSubmit(saveNewCategory)
+                .submitScope()
+                .onChange(of: newName) { _, _ in creationError = nil }
+            if let creationError {
+                Text(creationError).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("返回") { creating = false }
+                Button("创建", action: saveNewCategory)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .onAppear { focused = .newName }
+    }
+
+    private func saveNewCategory() {
+        guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let category = manager.addCategory(newName, selectForTimer: false) {
+            pick(category)
+        } else {
+            creationError = manager.problem ?? "无法保存分类。"
+            manager.problem = nil
+        }
     }
 
     private func submittedCategory(_ suggestions: [ActivityCategory], isBlank: Bool) -> ActivityCategory? {
@@ -3228,15 +3321,59 @@ struct PlanningDatePicker: View {
 
 struct PlanNotesField: View {
     @Binding var notes: String?
+    @State private var height: CGFloat = 78
+    @GestureState private var dragOffset: CGFloat = 0
+    private let heightRange: ClosedRange<CGFloat> = 78...250
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("备注（选填）").font(.subheadline)
-            NoteTextArea(initialText: notes ?? "", label: "计划备注", focusesOnAppear: false) { notes = $0 }
-                .frame(height: 78)
-                .clipShape(.rect(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
+            VStack(spacing: 0) {
+                NoteTextArea(initialText: notes ?? "", label: "计划备注", focusesOnAppear: false) { notes = $0 }
+                    .frame(height: boundedHeight(height + dragOffset))
+                resizeHandle
+            }
+            .clipShape(.rect(cornerRadius: 5))
+            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false) }
         }
+    }
+
+    private var resizeHandle: some View {
+        let handle = Image(systemName: "line.3.horizontal")
+            .font(.system(size: 8, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 14)
+            .background(.quaternary.opacity(0.30))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($dragOffset) { value, offset, _ in
+                    offset = value.translation.height
+                }
+                .onEnded { value in
+                    height = boundedHeight(height + value.translation.height)
+                })
+            .help("向下拖动以放大备注，向上拖动以缩小")
+            .accessibilityLabel("备注框高度")
+            .accessibilityValue("\(Int(height)) 点")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: height = boundedHeight(height + 32)
+                case .decrement: height = boundedHeight(height - 32)
+                @unknown default: break
+                }
+            }
+        return Group {
+            if #available(macOS 15.0, *) {
+                handle.pointerStyle(.rowResize)
+            } else {
+                handle
+            }
+        }
+    }
+
+    private func boundedHeight(_ proposed: CGFloat) -> CGFloat {
+        min(max(proposed, heightRange.lowerBound), heightRange.upperBound)
     }
 }
 
@@ -3244,6 +3381,7 @@ private struct PlanForm: View {
     @ObservedObject var manager: TimeManager
     @Environment(\.dismiss) private var dismiss
     @State var plan: WorkPlan
+    @State private var choosingCategory = false
     @State private var copyingToReminders = false
     @State private var choosingReminder = false
     @State private var confirmingDeletion = false
@@ -3259,7 +3397,8 @@ private struct PlanForm: View {
                            focusOnAppear: savedPlan == nil, submit: save)
             LabeledContent("分类") {
                 CategoryPicker(manager: manager, choices: manager.categoriesForEditing(plan.category),
-                               selection: plan.category) { plan.category = $0 }
+                               selection: plan.category, allowsCreation: true,
+                               presentation: $choosingCategory) { plan.category = $0 }
             }
             DatePicker("计划开始", selection: $plan.start, displayedComponents: [.date, .hourAndMinute])
             DatePicker("计划结束", selection: $plan.end, displayedComponents: [.date, .hourAndMinute])
@@ -3287,7 +3426,7 @@ private struct PlanForm: View {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存计划", action: save)
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(choosingCategory ? nil : .defaultAction)
                 .disabled(!canSave)
             }
         }

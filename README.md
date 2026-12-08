@@ -10,6 +10,12 @@
 
 InTime 是一个原生 Mac App。我用它安排每天和每周的工作，记录实际投入的时间，最后把计划、计时和心得带回同一份复盘里。
 
+## 1.4.65 更新
+
+- **规划备注可拉高**。新建或编辑时段与周期计划时，可拖动备注框底部的手柄调整高度，方便编辑长备注。
+- **分类浮层可滚动**。展开后可以浏览所有可用分类，输入关键词也能检索全部匹配项。
+- **在规划中直接新建分类**。从分类浮层添加新分类后会自动选中，已填的时间与备注会保留。
+
 ## 1.4.64 更新
 
 - **分类支持搜索联想**。在计时、新建计划和补记时，点击带色点的分类标签，输入关键词即可查找已有分类，按回车选中。候选项在浮层中显示，表单高度保持固定。
@@ -116,7 +122,7 @@ InTime 是一个原生 Mac App。我用它安排每天和每周的工作，记�
 
 ## 下载后怎么用？
 
-支持 **macOS 14 及以上**，适用于 Apple 芯片和 Intel Mac。解压下载包后打开「InTime.app」，也可以把它拖进「应用程序」。需要同步时，可从「设置」连接苹果日历和提醒事项。[下载 InTime 1.4.64 Mac 测试版](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/download/v1.4.64-test.1/InTime-macOS-1.4.64-universal-test.zip) · [发行说明](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.64-test.1)
+支持 **macOS 14 及以上**，适用于 Apple 芯片和 Intel Mac。解压下载包后打开「InTime.app」，也可以把它拖进「应用程序」。需要同步时，可从「设置」连接苹果日历和提醒事项。[下载 InTime 1.4.65 Mac 测试版](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/download/v1.4.65-test.1/InTime-macOS-1.4.65-universal-test.zip) · [发行说明](https://github.com/YixuanZhang224/apple-calendar-time-manager/releases/tag/v1.4.65-test.1)
 
 测试版使用临时签名。安装或升级时，macOS 可能提示检查应用和权限。若升级后 App 仍显示需要连接，可在「系统设置 → 隐私与安全性」里重新切换该 App 的日历或提醒事项权限，再重开 App。
 

@@ -516,7 +516,7 @@ final class TimeManager: ObservableObject {
         return true
     }
 
-    func addCategory(_ input: String) -> ActivityCategory? {
+    func addCategory(_ input: String, selectForTimer: Bool = true) -> ActivityCategory? {
         guard let proposed = ActivityCategory(customName: input) else {
             problem = "请输入 1 到 24 个字的分类名称。"
             return nil
@@ -536,7 +536,7 @@ final class TimeManager: ObservableObject {
             next.customCategories = (next.customCategories ?? []) + [category]
         }
         guard saveLog(next) else { return nil }
-        selectCategory(category)
+        if selectForTimer { selectCategory(category) }
         return category
     }
 

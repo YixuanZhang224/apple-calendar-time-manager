@@ -1069,6 +1069,7 @@ private struct CyclePlanForm: View {
     private let editingBlockID: UUID?
     private let hasMultipleBlocks: Bool
     private let didSchedule: () -> Void
+    @State private var choosingCategory = false
     @State private var schedulesExecution: Bool
     @State private var executionStart: Date
     @State private var executionEnd: Date
@@ -1102,7 +1103,8 @@ private struct CyclePlanForm: View {
                            focusOnAppear: true, submit: save)
             LabeledContent("分类") {
                 CategoryPicker(manager: manager, choices: manager.categoriesForEditing(item.category),
-                               selection: item.category) { item.category = $0 }
+                               selection: item.category, allowsCreation: true,
+                               presentation: $choosingCategory) { item.category = $0 }
             }
             if cycle != .year, editingBlockID == nil {
                 Toggle(hasMultipleBlocks ? "另排执行时段" : "安排执行时间", isOn: $schedulesExecution)
@@ -1120,7 +1122,7 @@ private struct CyclePlanForm: View {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存计划", action: save)
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(choosingCategory ? nil : .defaultAction)
                 .disabled(!canSave)
             }
         }

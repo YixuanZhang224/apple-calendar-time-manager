@@ -348,10 +348,9 @@ struct CyclePlanItem: Identifiable, Codable, PlanDetails {
 
 enum CategorySearch {
     static func suggestions(for input: String, in choices: [ActivityCategory],
-                            name: (ActivityCategory) -> String, limit: Int = 6) -> [ActivityCategory] {
-        guard limit > 0 else { return [] }
+                            name: (ActivityCategory) -> String) -> [ActivityCategory] {
         let identity = TaskTitle.key(input)
-        guard !identity.isEmpty else { return Array(choices.prefix(limit)) }
+        guard !identity.isEmpty else { return choices }
         let query = TaskTitle.searchKey(input)
         var exact: [ActivityCategory] = []
         var prefixes: [ActivityCategory] = []
@@ -368,7 +367,7 @@ enum CategorySearch {
                 containing.append(choice)
             }
         }
-        return Array((exact + prefixes + containing).prefix(limit))
+        return exact + prefixes + containing
     }
 }
 
