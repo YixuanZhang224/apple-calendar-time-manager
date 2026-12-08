@@ -346,6 +346,32 @@ struct CyclePlanItem: Identifiable, Codable, PlanDetails {
     var notes: String?
 }
 
+enum CategorySearch {
+    static func suggestions(for input: String, in choices: [ActivityCategory],
+                            name: (ActivityCategory) -> String, limit: Int = 6) -> [ActivityCategory] {
+        guard limit > 0 else { return [] }
+        let identity = TaskTitle.key(input)
+        guard !identity.isEmpty else { return Array(choices.prefix(limit)) }
+        let query = TaskTitle.searchKey(input)
+        var exact: [ActivityCategory] = []
+        var prefixes: [ActivityCategory] = []
+        var containing: [ActivityCategory] = []
+        for choice in choices {
+            let title = name(choice)
+            let titleKey = TaskTitle.key(title)
+            let searchKey = TaskTitle.searchKey(title)
+            if titleKey == identity {
+                exact.append(choice)
+            } else if titleKey.hasPrefix(identity) || (!query.isEmpty && searchKey.hasPrefix(query)) {
+                prefixes.append(choice)
+            } else if titleKey.contains(identity) || (!query.isEmpty && searchKey.contains(query)) {
+                containing.append(choice)
+            }
+        }
+        return Array((exact + prefixes + containing).prefix(limit))
+    }
+}
+
 enum TaskTitle {
     static func key(_ title: String) -> String {
         folded(title).split(whereSeparator: \.isWhitespace).joined(separator: " ")

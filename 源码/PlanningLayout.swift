@@ -1,5 +1,38 @@
 import Foundation
 
+struct PlanningMonthLayout {
+    static let columns = 7
+    static let inset: CGFloat = 6
+    static let spacing: CGFloat = 2
+    static let weekdayHeight: CGFloat = 22
+    static let cellInset: CGFloat = 5
+
+    let cellCount: Int
+    let cellHeight: CGFloat
+    let dayLabelHeight: CGFloat
+    let itemHeight: CGFloat
+
+    init(height: CGFloat, dayCount: Int, leading: Int, dayLabelHeight: CGFloat, itemHeight: CGFloat) {
+        let weeks = max(1, (leading + dayCount + Self.columns - 1) / Self.columns)
+        cellCount = weeks * Self.columns
+        self.itemHeight = itemHeight
+        let available = height - Self.inset * 2 - Self.weekdayHeight - Self.spacing * CGFloat(weeks)
+        cellHeight = max(0, (available / CGFloat(weeks) * 2).rounded(.down) / 2)
+        self.dayLabelHeight = min(dayLabelHeight, max(0, cellHeight - Self.cellInset * 2))
+    }
+
+    func itemRows(hasReminders: Bool) -> Int {
+        let usableHeight = max(0, cellHeight - Self.cellInset * 2 - dayLabelHeight)
+        let rows = Int((usableHeight / itemHeight).rounded(.down))
+        return max(0, rows - (hasReminders ? 1 : 0))
+    }
+
+    func visibleItemCount(total: Int, hasReminders: Bool) -> Int {
+        let lines = itemRows(hasReminders: hasReminders)
+        return total <= lines ? total : max(0, lines - 1)
+    }
+}
+
 struct PlanningQueue {
     struct Scheduled: Identifiable {
         enum ID: Hashable {

@@ -117,6 +117,8 @@ struct PlanningView: View {
     @AppStorage("planningContent") private var content = PlanningContent.combined
     @AppStorage("planningDisplayedHours") private var storedHours = "0-24"
     @AppStorage("planningQueueWidth") private var storedQueueWidth = 220.0
+    @ScaledMetric(relativeTo: .callout) private var monthDayLabelHeight = 17.0
+    @ScaledMetric(relativeTo: .caption2) private var monthItemHeight = 15.0
     @State private var showingHours = false
     @State private var firstHour = 0
     @State private var lastHour = 24
@@ -846,51 +848,72 @@ struct PlanningView: View {
 
     private func monthGrid(_ entries: [PlanningEntry], remindersByDay: [Date: [ReminderOccurrence]]) -> some View {
         let firstWeekday = localCalendar.component(.weekday, from: visibleRange.start)
-        let leading = (firstWeekday - localCalendar.firstWeekday + 7) % 7
-        let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 2), count: 7)
+        let weekSize = PlanningMonthLayout.columns
+        let spacing = PlanningMonthLayout.spacing
+        let leading = (firstWeekday - localCalendar.firstWeekday + weekSize) % weekSize
+        let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: spacing), count: weekSize)
+        let monthDays = days
         let dropDay = queuePreview.map { localCalendar.startOfDay(for: $0.start) }
-        return ScrollView {
-            LazyVGrid(columns: columns, spacing: 2) {
+        return GeometryReader { geometry in
+            let layout = PlanningMonthLayout(height: geometry.size.height, dayCount: monthDays.count,
+                                             leading: leading, dayLabelHeight: monthDayLabelHeight,
+                                             itemHeight: monthItemHeight)
+            LazyVGrid(columns: columns, spacing: spacing) {
                 ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { weekday in
-                    Text(weekday).font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
+                    Text(weekday).font(.caption).foregroundStyle(.secondary)
+                        .frame(height: PlanningMonthLayout.weekdayHeight)
                 }
-                ForEach(0..<leading, id: \.self) { _ in Color.clear.frame(height: 68) }
-                ForEach(days) { day in
-                    let items = entries.filter { day.clipped($0.interval) != nil }
-                        .sorted { $0.interval.start < $1.interval.start }
-                    monthCell(day, items: items, reminders: remindersByDay[day.id, default: []],
-                              isDropTarget: day.id == dropDay)
+                ForEach(0..<layout.cellCount, id: \.self) { index in
+                    let dayIndex = index - leading
+                    if monthDays.indices.contains(dayIndex) {
+                        let day = monthDays[dayIndex]
+                        let items = entries.filter { day.clipped($0.interval) != nil }
+                            .sorted { $0.interval.start < $1.interval.start }
+                        monthCell(day, items: items, reminders: remindersByDay[day.id, default: []],
+                                  layout: layout, isDropTarget: day.id == dropDay)
+                    } else {
+                        RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.025))
+                            .frame(height: layout.cellHeight)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
-            .padding(6)
+            .padding(PlanningMonthLayout.inset)
         }
         .background { PlanningFrameReader(region: .viewport) }
     }
 
     private func monthCell(_ day: PlanningDay, items: [PlanningEntry], reminders: [ReminderOccurrence],
-                           isDropTarget: Bool) -> some View {
-        Button { showDay(day.id) } label: {
-            VStack(alignment: .leading, spacing: 2) {
+                           layout: PlanningMonthLayout, isDropTarget: Bool) -> some View {
+        let hasReminders = !reminders.isEmpty
+        let visible = layout.visibleItemCount(total: items.count, hasReminders: hasReminders)
+        return Button { showDay(day.id) } label: {
+            VStack(alignment: .leading, spacing: 0) {
                 Text(calendarDate(day.id, format: "d")).font(.callout.weight(.semibold))
                     .foregroundStyle(localCalendar.isDateInToday(day.id) ? Color.accentColor : .primary)
-                if let first = reminders.first {
+                    .frame(height: layout.dayLabelHeight)
+                if layout.itemRows(hasReminders: false) > 0, let first = reminders.first {
                     HStack(spacing: 3) {
                         Image(systemName: first.isPreview ? "repeat" : "checklist")
                         Text(first.title).lineLimit(1)
                         if reminders.count > 1 { Text("+\(reminders.count - 1)").fixedSize() }
                     }
                     .font(.caption2).foregroundStyle(.secondary)
+                    .frame(height: layout.itemHeight)
                 }
-                ForEach(items.prefix(2)) { entry in
+                ForEach(items.prefix(visible)) { entry in
                     Text(entry.title).font(.caption2).foregroundStyle(entry.tint).lineLimit(1)
+                        .frame(height: layout.itemHeight)
                 }
-                if items.count > 2 {
-                    Text("+\(items.count - 2)").font(.caption2).foregroundStyle(.secondary)
+                if items.count > visible && layout.itemRows(hasReminders: hasReminders) > 0 {
+                    Text("+\(items.count - visible)").font(.caption2).foregroundStyle(.secondary)
+                        .frame(height: layout.itemHeight)
                 }
-                Spacer(minLength: 0)
             }
-            .padding(5)
-            .frame(maxWidth: .infinity, minHeight: 68, alignment: .topLeading)
+            .padding(PlanningMonthLayout.cellInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: layout.cellHeight, alignment: .topLeading)
+            .clipped()
             .background(isDropTarget ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.06),
                         in: .rect(cornerRadius: 5))
             .contentShape(Rectangle())
@@ -1077,8 +1100,9 @@ private struct CyclePlanForm: View {
             Text(cycle.label(at: date)).foregroundStyle(.secondary)
             TaskTitleField(label: "计划名称", title: $item.title, history: manager.taskTitleHistory,
                            focusOnAppear: true, submit: save)
-            Picker("类别", selection: $item.category) {
-                ForEach(manager.categoriesForEditing(item.category)) { Text(manager.categoryName($0)).tag($0) }
+            LabeledContent("分类") {
+                CategoryPicker(manager: manager, choices: manager.categoriesForEditing(item.category),
+                               selection: item.category) { item.category = $0 }
             }
             if cycle != .year, editingBlockID == nil {
                 Toggle(hasMultipleBlocks ? "另排执行时段" : "安排执行时间", isOn: $schedulesExecution)

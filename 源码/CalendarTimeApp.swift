@@ -922,10 +922,9 @@ private struct CategoryDeletionView: View {
             if manager.categoryIsInUse(category) {
                 Text("现有记录、计划和进行中的计时会转到所选分类。")
                     .foregroundStyle(.secondary)
-                Picker("转到分类", selection: $replacement) {
-                    ForEach(manager.categoryDeletionChoices(for: category)) { choice in
-                        Text(manager.categoryName(choice)).tag(Optional(choice))
-                    }
+                LabeledContent("转到分类") {
+                    CategoryPicker(manager: manager, choices: manager.categoryDeletionChoices(for: category),
+                                   selection: replacement, label: "转到分类") { replacement = $0 }
                 }
             } else {
                 Text("这个分类会从管理列表和分类选项中移除。")
@@ -1059,6 +1058,145 @@ struct TaskTitleField: View {
     }
 }
 
+struct CategoryPicker: View {
+    @ObservedObject var manager: TimeManager
+    let choices: [ActivityCategory]
+    var selection: ActivityCategory?
+    var label = "分类"
+    let select: (ActivityCategory) -> Void
+    @State private var showingChoices = false
+
+    var body: some View {
+        let name = selection.map(manager.categoryName) ?? "选择分类"
+        Button {
+            showingChoices.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                if let selection { CategoryDot(category: selection) }
+                Text(name).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .font(.callout)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(name)
+        .help("搜索并选择分类 · \(name)")
+        .popover(isPresented: $showingChoices, arrowEdge: .bottom) {
+            CategorySearchField(manager: manager, choices: choices, selection: selection) { category in
+                select(category)
+                showingChoices = false
+            }
+            .padding(8)
+            .frame(width: 220)
+        }
+    }
+}
+
+private struct CategorySearchField: View {
+    @ObservedObject var manager: TimeManager
+    let choices: [ActivityCategory]
+    var selection: ActivityCategory?
+    var action = "选择"
+    let select: (ActivityCategory) -> Void
+
+    @FocusState private var focused: Bool
+    @State private var query = ""
+    @State private var highlighted: Int?
+
+    var body: some View {
+        let isBlank = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let suggestions = CategorySearch.suggestions(for: query, in: choices, name: manager.categoryName, limit: 6)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("搜索分类", text: $query)
+                    .labelsHidden().textFieldStyle(.plain).focused($focused)
+                    .onKeyPress(.downArrow) {
+                        guard !suggestions.isEmpty else { return .ignored }
+                        highlighted = min((highlighted ?? -1) + 1, suggestions.count - 1)
+                        return .handled
+                    }
+                    .onKeyPress(.upArrow) {
+                        guard let highlighted else { return .ignored }
+                        self.highlighted = highlighted > 0 ? highlighted - 1 : nil
+                        return .handled
+                    }
+                    .onKeyPress(.return) {
+                        guard let category = submittedCategory(suggestions, isBlank: isBlank) else { return .ignored }
+                        pick(category)
+                        return .handled
+                    }
+                    .onSubmit {
+                        if let category = submittedCategory(suggestions, isBlank: isBlank) { pick(category) }
+                    }
+                    .onChange(of: query) { _, _ in highlighted = nil }
+                if !isBlank {
+                    Button { query = ""; focused = true } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .accessibilityLabel("清除搜索")
+                }
+            }
+            .font(.callout)
+            .padding(6)
+            .background(.quaternary.opacity(0.65), in: .rect(cornerRadius: 5))
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(suggestions.enumerated()), id: \.element) { index, category in
+                        Button { pick(category) } label: {
+                            HStack(spacing: 6) {
+                                CategoryDot(category: category)
+                                Text(manager.categoryName(category)).lineLimit(1)
+                                if !manager.isCategoryActive(category) {
+                                    Text("已停用").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                if category == selection {
+                                    Image(systemName: "checkmark").font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .background((highlighted ?? (isBlank ? nil : 0)) == index
+                                            ? Color.accentColor.opacity(0.14) : Color.clear,
+                                        in: .rect(cornerRadius: 4))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .accessibilityLabel("\(action)分类 \(manager.categoryName(category))")
+                    }
+                }
+                .font(.callout)
+            } else if !isBlank {
+                Text("没有匹配的分类").font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+            }
+        }
+        .onAppear { focused = true }
+    }
+
+    private func submittedCategory(_ suggestions: [ActivityCategory], isBlank: Bool) -> ActivityCategory? {
+        let index = highlighted ?? 0
+        guard (!isBlank || highlighted != nil), suggestions.indices.contains(index) else { return nil }
+        return suggestions[index]
+    }
+
+    private func pick(_ category: ActivityCategory) {
+        select(category)
+        query = ""
+        highlighted = nil
+    }
+}
+
 private struct FocusCard: View {
     @ObservedObject var manager: TimeManager
     @Binding var title: String
@@ -1116,9 +1254,9 @@ private struct FocusCard: View {
                     .labelsHidden().pickerStyle(.segmented)
                     HStack(alignment: .top, spacing: 8) {
                         TaskTitleField(title: $title, history: manager.taskTitleHistory, submit: begin)
-                        Picker("分类", selection: $manager.selectedCategory) {
-                            ForEach(manager.categories) { Text(manager.categoryName($0)).tag($0) }
-                        }.labelsHidden().frame(maxWidth: 125)
+                        CategoryPicker(manager: manager, choices: manager.categories,
+                                       selection: manager.selectedCategory) { manager.selectedCategory = $0 }
+                            .frame(maxWidth: 155)
                     }
                     if let preset = manager.selectedPreset {
                         Picker("专注时长（分钟）", selection: Binding(
@@ -1816,51 +1954,62 @@ private struct ReviewView: View {
     }
 
     private var customCategoryPicker: some View {
-        Button(customCategories.map { "已选 \($0.count) 个类别" } ?? "选择类别",
+        Button(customCategories.map { "已选 \($0.count) 个分类" } ?? "选择分类",
                systemImage: "line.3.horizontal.decrease.circle") { showingCategories.toggle() }
-            .accessibilityLabel("筛选复盘类别")
-            .accessibilityValue(customCategories.map { "已选 \($0.count) 个类别" } ?? "全部类别")
+            .accessibilityLabel("筛选复盘分类")
+            .accessibilityValue(customCategories.map { "已选 \($0.count) 个分类" } ?? "全部分类")
             .popover(isPresented: $showingCategories, arrowEdge: .bottom) {
+                let selected = customCategories ?? []
                 VStack(alignment: .leading, spacing: 11) {
                     HStack {
-                        Text("呈现哪些类别").font(.headline)
+                        Text("筛选分类").font(.headline)
                         Spacer()
-                        Button("全选") { categorySelection = Data() }.buttonStyle(.borderless)
+                        Button("全部") { categorySelection = Data() }.buttonStyle(.borderless)
                         Button("清空") { storeCategories([]) }.buttonStyle(.borderless)
                     }
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(manager.allCategories) { category in
-                                Toggle(isOn: Binding(
-                                    get: { customCategories?.contains(category) ?? true },
-                                    set: { setCategory(category, included: $0) }
-                                )) {
-                                    HStack(spacing: 7) {
-                                        CategoryDot(category: category)
-                                        Text(manager.categoryName(category))
-                                        if !manager.isCategoryActive(category) {
-                                            Text("已停用").font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if customCategories == nil {
+                        Text("当前显示全部分类").font(.caption).foregroundStyle(.secondary)
+                    } else if !selected.isEmpty {
+                        selectedCategoryChips(selected)
                     }
-                    .frame(maxHeight: 260)
+                    CategorySearchField(manager: manager, choices: manager.allCategories.filter { !selected.contains($0) },
+                                        action: "添加") { category in
+                        storeCategories(selected.union([category]))
+                    }
                     HStack {
                         Spacer()
-                        Button("完成") { showingCategories = false }.keyboardShortcut(.defaultAction)
+                        Button("完成") { showingCategories = false }
                     }
                 }
-                .padding(15).frame(width: 278)
+                .padding(15).frame(width: 330)
             }
     }
 
-    private func setCategory(_ category: ActivityCategory, included: Bool) {
-        var selection = customCategories ?? Set(manager.allCategories)
-        if included { selection.insert(category) } else { selection.remove(category) }
-        storeCategories(selection)
+    private func selectedCategoryChips(_ selection: Set<ActivityCategory>) -> some View {
+        let ordered = manager.allCategories.filter { selection.contains($0) }
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+        return ScrollView {
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(ordered) { category in
+                    let name = manager.categoryName(category)
+                    Button { storeCategories(selection.subtracting([category])) } label: {
+                        HStack(spacing: 5) {
+                            CategoryDot(category: category)
+                            Text(name).lineLimit(1)
+                            Spacer(minLength: 0)
+                            Image(systemName: "xmark").font(.caption2)
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 6).frame(height: 23)
+                        .background(.quaternary, in: Capsule())
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("移除分类 \(name)").help("移除 \(name)")
+                }
+            }
+        }
+        .frame(height: CGFloat(min(3, (ordered.count + 2) / 3)) * 27)
     }
 
     private func storeCategories(_ categories: Set<ActivityCategory>) {
@@ -2824,8 +2973,9 @@ private struct PastRecordForm: View {
                 TaskTitleField(title: $title, history: manager.taskTitleHistory) {
                     if !saveDisabled { save() }
                 }
-                Picker("分类", selection: $category) {
-                    ForEach(manager.categoriesForEditing(record?.category)) { Text(manager.categoryName($0)).tag($0) }
+                LabeledContent("分类") {
+                    CategoryPicker(manager: manager, choices: manager.categoriesForEditing(record?.category),
+                                   selection: category) { self.category = $0 }
                 }
             }
             if usesStartOnly {
@@ -3107,8 +3257,9 @@ private struct PlanForm: View {
             if savedPlan == nil { Text("新计划").font(.headline) }
             TaskTitleField(label: "计划名称", title: $plan.title, history: manager.taskTitleHistory,
                            focusOnAppear: savedPlan == nil, submit: save)
-            Picker("分类", selection: $plan.category) {
-                ForEach(manager.categoriesForEditing(plan.category)) { Text(manager.categoryName($0)).tag($0) }
+            LabeledContent("分类") {
+                CategoryPicker(manager: manager, choices: manager.categoriesForEditing(plan.category),
+                               selection: plan.category) { plan.category = $0 }
             }
             DatePicker("计划开始", selection: $plan.start, displayedComponents: [.date, .hourAndMinute])
             DatePicker("计划结束", selection: $plan.end, displayedComponents: [.date, .hourAndMinute])
