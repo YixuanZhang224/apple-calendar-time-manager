@@ -1082,6 +1082,176 @@ struct ReviewSummary {
     }
 }
 
+struct ReviewCategoryItems {
+    enum Entry: Identifiable {
+        enum ID: Hashable { case actual(UUID), planned(UUID), cycle(UUID) }
+
+        case actual(Activity)
+        case planned(WorkPlan)
+        case cycle(CyclePlanItem, ReviewPeriod, Date)
+
+        var id: ID {
+            switch self {
+            case .actual(let record): return .actual(record.id)
+            case .planned(let plan): return .planned(plan.id)
+            case .cycle(let item, _, _): return .cycle(item.id)
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .actual(let record): return record.title
+            case .planned(let plan): return plan.title
+            case .cycle(let item, _, _): return item.title
+            }
+        }
+
+        var category: ActivityCategory {
+            switch self {
+            case .actual(let record): return record.category
+            case .planned(let plan): return plan.category
+            case .cycle(let item, _, _): return item.category
+            }
+        }
+
+        var actual: Activity? {
+            if case .actual(let record) = self { return record }
+            return nil
+        }
+
+        func start(in interval: DateInterval) -> Date? {
+            switch self {
+            case .actual(let record):
+                return record.spans.compactMap { $0.clipped(to: interval)?.start }.min()
+            case .planned(let plan):
+                return max(plan.start, interval.start)
+            case .cycle(_, let period, let date):
+                return period == .day ? date : nil
+            }
+        }
+    }
+
+    struct Day: Identifiable {
+        let date: Date?
+        let entries: [Entry]
+        var id: Date? { date }
+    }
+
+    struct Task: Identifiable {
+        let id: String
+        let title: String
+        let entries: [Entry]
+    }
+
+    let summary: ReviewSummary
+    let entries: [Entry]
+    private let plansByID: [UUID: WorkPlan]
+    private let cycleSources: [UUID: CyclePlanSource]
+
+    init(summary: ReviewSummary, period: ReviewPeriod, plans: [WorkPlan],
+         cyclePlans: [String: [CyclePlanItem]], filter: ReviewFilter) {
+        self.summary = summary
+        plansByID = Dictionary(plans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        cycleSources = cyclePlans.reduce(into: [:]) { sources, bucket in
+            for item in bucket.value {
+                sources[item.id] = CyclePlanSource(key: bucket.key, item: item)
+            }
+        }
+
+        let interval = summary.interval
+        let scheduled = plans.filter { $0.overlaps(interval) }
+        let scheduledIDs = Set(scheduled.compactMap(\.cycleItemID))
+        let timed = scheduled.filter { plan in
+            (filter.categories?.contains(plan.category) ?? true) &&
+                (!filter.notesOnly || plan.comparisonNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        }
+        var all = summary.records.map(Entry.actual) + timed.map(Entry.planned)
+        if !filter.notesOnly {
+            for bucketPeriod in Self.componentPeriods(for: period) {
+                var window = bucketPeriod.interval(at: interval.start)
+                while window.start < interval.end, window.duration > 0 {
+                    let key = bucketPeriod.summaryKey(at: window.start)
+                    for item in cyclePlans[key, default: []]
+                    where !scheduledIDs.contains(item.id) && (filter.categories?.contains(item.category) ?? true) {
+                        all.append(.cycle(item, bucketPeriod, window.start))
+                    }
+                    window = bucketPeriod.interval(at: window.end)
+                }
+            }
+        }
+        entries = all.enumerated().map { (offset: $0.offset, entry: $0.element, start: $0.element.start(in: interval)) }
+            .sorted { lhs, rhs in
+                let left = lhs.start ?? .distantFuture
+                let right = rhs.start ?? .distantFuture
+                return left == right ? lhs.offset < rhs.offset : left < right
+            }
+            .map(\.entry)
+    }
+
+    private static func componentPeriods(for period: ReviewPeriod) -> [ReviewPeriod] {
+        switch period {
+        case .day: return [.day]
+        case .week: return [.day, .week]
+        case .month: return [.day, .week, .month]
+        }
+    }
+
+    func days(for items: [Entry]) -> [Day] {
+        let groups = Dictionary(grouping: items) { item in
+            item.start(in: summary.interval).map { localCalendar.startOfDay(for: $0) }
+        }
+        return groups.keys.sorted { ($0 ?? .distantFuture) < ($1 ?? .distantFuture) }
+            .map { Day(date: $0, entries: groups[$0, default: []]) }
+    }
+
+    func tasks(for items: [Entry]) -> [Task] {
+        let titles = items.map { item in (title: taskTitle(for: item), item: item) }
+        let groups = Dictionary(grouping: titles) { TaskTitle.key($0.title) }
+        var seen = Set<String>()
+        return titles.compactMap { row in
+            let key = TaskTitle.key(row.title)
+            guard seen.insert(key).inserted else { return nil }
+            return Task(id: key, title: row.title, entries: groups[key, default: []].map(\.item))
+        }
+    }
+
+    private func taskTitle(for item: Entry) -> String {
+        guard let record = item.actual else { return item.title }
+        return linkedPlan(for: record)?.title
+            ?? record.cycleItemID.flatMap { cycleSources[$0]?.item.title }
+            ?? item.title
+    }
+
+    func linkedPlan(for record: Activity) -> WorkPlan? {
+        record.planID.flatMap { plansByID[$0] }
+    }
+
+    func hasLinkedRecord(for plan: WorkPlan) -> Bool {
+        summary.records.contains { $0.planID == plan.id }
+    }
+
+    func hasLinkedRecord(for item: CyclePlanItem) -> Bool {
+        summary.records.contains {
+            $0.cycleItemID == item.id || linkedPlan(for: $0)?.cycleItemID == item.id
+        }
+    }
+
+    func plannedDuration(for entries: [Entry]) -> TimeInterval {
+        let interval = summary.interval
+        let blocks = entries.compactMap { entry -> FocusSpan? in
+            guard case .planned(let plan) = entry else { return nil }
+            return FocusSpan(start: plan.start, end: plan.end).clipped(to: interval)
+        }.sorted { $0.start < $1.start }
+        var coveredUntil = interval.start
+        var total: TimeInterval = 0
+        for block in blocks where block.end > coveredUntil {
+            total += block.end.timeIntervalSince(max(coveredUntil, block.start))
+            coveredUntil = block.end
+        }
+        return total
+    }
+}
+
 enum AppPaths {
     static let work = URL.applicationSupportDirectory.appending(path: "CalendarTime", directoryHint: .isDirectory)
 

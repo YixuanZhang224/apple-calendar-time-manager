@@ -1562,15 +1562,22 @@ private struct ActivityRow: View {
     var showsUnplanned = false
     let edit: () -> Void
     let delete: () -> Void
+    var inCategoryDetail = false
+    var collapsesReflection = false
+    var openLinkedPlan: (() -> Void)?
     @State private var draft = ""
+    @State private var showingReflection = false
     @State private var showingPlanLink = false
     @FocusState private var reflectionFocused: Bool
 
     private var isEditing: Bool { editingReflection == record.id }
 
     var body: some View {
-        let start = calendarDate(max(record.start, interval.start), format: "HH:mm")
-        let end = calendarDate(min(record.end, interval.end), format: "HH:mm")
+        let startDate = max(record.start, interval.start)
+        let endDate = min(record.end, interval.end)
+        let start = calendarDate(startDate, format: "HH:mm")
+        let endFormat = inCategoryDetail && !localCalendar.isDate(startDate, inSameDayAs: endDate) ? "M/d HH:mm" : "HH:mm"
+        let end = calendarDate(endDate, format: endFormat)
         let linked = manager.linkedPlanTitle(planID: record.planID, cycleItemID: record.cycleItemID)
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1578,12 +1585,18 @@ private struct ActivityRow: View {
                 Text("\(start)–\(end)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(record.title)
-                    Text(manager.categoryName(record.category) + (showsUnplanned ? " · 未关联计划" : ""))
+                    Text((inCategoryDetail ? "实际" : manager.categoryName(record.category)) + (showsUnplanned ? " · 未关联计划" : ""))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
                 Text(durationText(creditedDuration ?? record.duration(in: interval)))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if let openLinkedPlan {
+                    Button(action: openLinkedPlan) { Image(systemName: "calendar") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("查看关联规划 \(record.title)")
+                        .help("查看关联规划")
+                }
                 Button {
                     showingPlanLink = true
                 } label: {
@@ -1598,7 +1611,16 @@ private struct ActivityRow: View {
             }
             Group {
                 if isEditing { reflectionEditor }
-                else if let reflection = record.reflection { reflectionCard(reflection) }
+                else if let reflection = record.reflection {
+                    if collapsesReflection {
+                        DisclosureGroup("执行心得", isExpanded: $showingReflection) {
+                            reflectionCard(reflection)
+                        }
+                        .font(.callout)
+                    } else {
+                        reflectionCard(reflection)
+                    }
+                }
                 else {
                     Button("写心得", systemImage: "square.and.pencil") { editingReflection = record.id }
                         .font(.caption).buttonStyle(.borderless)
@@ -1638,7 +1660,7 @@ private struct ActivityRow: View {
     private func reflectionCard(_ note: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("执行心得").font(.caption.weight(.semibold))
+                if !collapsesReflection { Text("执行心得").font(.caption.weight(.semibold)) }
                 Spacer()
                 Button { editingReflection = record.id } label: { Image(systemName: "pencil") }
                     .buttonStyle(.borderless).accessibilityLabel("编辑心得 \(record.title)")
@@ -1796,6 +1818,7 @@ private struct ReviewView: View {
     @State private var date = Date.now
     @AppStorage("reviewOnlyWithNotes") private var notesOnly = false
     @State private var trendSelection: TrendSelection?
+    @State private var categoryDetail: CategoryReviewSelection?
     @State private var showingCategories = false
     @State private var editingReflection: UUID?
     @State private var hoveredSection: Section?
@@ -1835,22 +1858,19 @@ private struct ReviewView: View {
         let cycle = PlanCycle(period)
         let cycleItems = manager.cyclePlanItems(for: cycle, date: date)
             .filter { includedCategories?.contains($0.category) ?? true }
-        let hasDistribution = !summary.records.isEmpty
+        let categoryItems = reviewItems(summary, for: period)
+        let hasDistribution = !categoryItems.entries.isEmpty
         let hasTrend = period != .day
         let hasCycle = !cycleItems.isEmpty
         let hasComparison = !plans.isEmpty || !unplanned.isEmpty
-        let hasTimeline = !detail.records.isEmpty
+        let hasTimeline = categoryDetail != nil || !detail.records.isEmpty
         let sections: [Section?] = [.overview, hasDistribution ? .distribution : nil, hasTrend ? .trend : nil,
                                     hasCycle ? .plan : nil, .summary, hasComparison ? .comparison : nil,
                                     hasTimeline ? .timeline : nil]
 
         ScrollViewReader { proxy in
             HStack(alignment: .top, spacing: 0) {
-                reviewNavigation(sections.compactMap { $0 }) { section in
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                        proxy.scrollTo(section, anchor: .top)
-                    }
-                }
+                reviewNavigation(sections.compactMap { $0 }) { jump(to: $0, with: proxy) }
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
@@ -1859,8 +1879,24 @@ private struct ReviewView: View {
                             categoryFilter
                         }
                         .id(Section.overview)
-                        if hasDistribution { distribution(summary).id(Section.distribution) }
-                        if hasTrend { trend(summary).id(Section.trend) }
+                        if hasDistribution {
+                            distribution(categoryItems) { category in
+                                trendSelection = nil
+                                showCategory(category, day: nil, proxy: proxy)
+                            }
+                            .id(Section.distribution)
+                        }
+                        if hasTrend {
+                            trend(summary) { selection in
+                                trendSelection = selection
+                                if let selection, let category = selection.category {
+                                    showCategory(category, day: selection.date, proxy: proxy)
+                                } else {
+                                    categoryDetail = nil
+                                }
+                            }
+                            .id(Section.trend)
+                        }
                         if hasCycle {
                             CyclePlanCard(manager: manager, cycle: cycle, date: date, items: cycleItems,
                                           actuals: summary.cycleDurations(with: manager.plans))
@@ -1870,7 +1906,7 @@ private struct ReviewView: View {
                             .id(Section.summary)
                         if hasComparison {
                             planComparison(plans, unplanned: unplanned, detail: detail, singleDay: singleDay) { record in
-                                if detail.records.contains(where: { $0.id == record.id }) {
+                                if categoryDetail == nil, detail.records.contains(where: { $0.id == record.id }) {
                                     highlightedRecord = record.id
                                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                                         proxy.scrollTo(record.id, anchor: .center)
@@ -1881,7 +1917,23 @@ private struct ReviewView: View {
                             }
                             .id(Section.comparison)
                         }
-                        if hasTimeline {
+                        if let categoryDetail {
+                            let items = categoryDetail.day == nil ? categoryItems :
+                                reviewItems(ReviewSummary(period: .day, date: categoryDetail.day ?? date,
+                                                          records: records, filter: filter), for: .day)
+                            CategoryReviewCard(manager: manager, context: items, category: categoryDetail.category,
+                                               period: categoryDetail.day == nil ? period : .day,
+                                               notesOnly: notesOnly, edit: edit, editPlan: editPlan, delete: delete,
+                                               back: {
+                                                   self.categoryDetail = nil
+                                                   trendSelection = nil
+                                                   jump(to: .distribution, with: proxy)
+                                               }, wholePeriod: categoryDetail.day == nil ? nil : {
+                                                   trendSelection = nil
+                                                   showCategory(categoryDetail.category, day: nil, proxy: proxy)
+                                               })
+                                .id(Section.timeline)
+                        } else if hasTimeline {
                             timeline(detail, unplanned: Set(unplanned.map(\.id)), singleDay: singleDay)
                                 .id(Section.timeline)
                         } else {
@@ -1893,10 +1945,16 @@ private struct ReviewView: View {
                     .padding(.horizontal, 20)
                     .padding(.vertical, 16)
                 }
+                .onChange(of: categoryDetail) { _, selection in
+                    if selection != nil { jump(to: .timeline, with: proxy) }
+                }
             }
         }
-        .onChange(of: period) { _, _ in trendSelection = nil }
-        .onChange(of: date) { _, _ in trendSelection = nil }
+        .onChange(of: period) { _, _ in clearDetail() }
+        .onChange(of: date) { _, _ in clearDetail() }
+        .onChange(of: includedCategories) { _, allowed in
+            if let categoryDetail, allowed?.contains(categoryDetail.category) == false { clearDetail() }
+        }
         .onChange(of: categoryScope) { _, _ in
             if let selection = trendSelection {
                 trendSelection = TrendSelection(date: selection.date, category: nil)
@@ -1907,6 +1965,28 @@ private struct ReviewView: View {
                !categories.contains(category) {
                 trendSelection = TrendSelection(date: selection.date, category: nil)
             }
+        }
+    }
+
+    private func reviewItems(_ summary: ReviewSummary, for period: ReviewPeriod) -> ReviewCategoryItems {
+        ReviewCategoryItems(summary: summary, period: period, plans: manager.plans,
+                            cyclePlans: manager.log.cyclePlans ?? [:], filter: filter)
+    }
+
+    private func showCategory(_ category: ActivityCategory, day: Date?, proxy: ScrollViewProxy) {
+        let selection = CategoryReviewSelection(category: category, day: day)
+        if categoryDetail == selection { jump(to: .timeline, with: proxy) }
+        else { categoryDetail = selection }
+    }
+
+    private func clearDetail() {
+        categoryDetail = nil
+        trendSelection = nil
+    }
+
+    private func jump(to section: Section, with proxy: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+            proxy.scrollTo(section, anchor: .top)
         }
     }
 
@@ -1941,6 +2021,7 @@ private struct ReviewView: View {
         switch section {
         case .plan: return PlanCycle(period).title
         case .summary: return period.summaryTitle
+        case .timeline: return categoryDetail == nil ? section.rawValue : "分类明细"
         default: return section.rawValue
         }
     }
@@ -2274,7 +2355,13 @@ private struct ReviewView: View {
         date = localCalendar.date(byAdding: period.component, value: direction, to: origin) ?? date
     }
 
-    private func distribution(_ summary: ReviewSummary) -> some View {
+    private func distribution(_ items: ReviewCategoryItems, select: @escaping (ActivityCategory) -> Void) -> some View {
+        let summary = items.summary
+        let tracked = Set(summary.categories.map(\.category))
+        let extra = Set(items.entries.map(\.category)).subtracting(tracked).sorted {
+            manager.categoryName($0).localizedStandardCompare(manager.categoryName($1)) == .orderedAscending
+        }
+        let rows = summary.categories + extra.map { CategoryDuration(category: $0, seconds: 0) }
         let counts = Dictionary(grouping: summary.records, by: \.category).mapValues { $0.count }
         return VStack(alignment: .leading, spacing: 13) {
             Text("按类别分布").font(.headline)
@@ -2286,33 +2373,41 @@ private struct ReviewView: View {
                 ReviewGroupChart(groups: summary.groupDurations(groupFor: manager.reviewGroup), total: summary.total)
                 Divider()
             }
-            ForEach(summary.categories) { row in
-                HStack(spacing: 10) {
-                    CategoryDot(category: row.category)
-                    let name = manager.categoryName(row.category)
-                    Text(name).lineLimit(1).help(name)
-                        .frame(width: 76, alignment: .leading)
-                    GeometryReader { geometry in
-                        Capsule().fill(.quaternary)
-                        Capsule().fill(Color(nsColor: colorForCategory(row.category)))
-                            .frame(width: geometry.size.width * row.seconds / max(summary.total, 1))
+            ForEach(rows) { row in
+                Button { select(row.category) } label: {
+                    HStack(spacing: 10) {
+                        CategoryDot(category: row.category)
+                        Text(manager.categoryName(row.category)).lineLimit(1)
+                            .frame(width: 76, alignment: .leading)
+                        GeometryReader { geometry in
+                            Capsule().fill(.quaternary)
+                            Capsule().fill(Color(nsColor: colorForCategory(row.category)))
+                                .frame(width: geometry.size.width * row.seconds / max(summary.total, 1))
+                        }
+                        .frame(height: 9)
+                        Text("\(counts[row.category, default: 0]) 段")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            .frame(width: 39, alignment: .trailing)
+                        Text(durationText(row.seconds)).monospacedDigit()
+                            .frame(width: 118, alignment: .trailing)
+                        Text(summary.total > 0 ? "\(Int((row.seconds / summary.total * 100).rounded()))%" : "—")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                            .frame(width: 40, alignment: .trailing)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    .frame(height: 9)
-                    Text("\(counts[row.category, default: 0]) 段")
-                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                        .frame(width: 39, alignment: .trailing)
-                    Text(durationText(row.seconds)).monospacedDigit()
-                        .frame(width: 118, alignment: .trailing)
-                    Text("\(Int((row.seconds / summary.total * 100).rounded()))%")
-                        .monospacedDigit().foregroundStyle(.secondary)
-                        .frame(width: 40, alignment: .trailing)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("查看本\(period.rawValue)\(manager.categoryName(row.category))事项")
+                .accessibilityLabel("\(manager.categoryName(row.category))，\(durationText(row.seconds))，查看分类明细")
             }
         }
         .padding(16).cardBackground()
     }
 
-    private func trend(_ summary: ReviewSummary) -> some View {
+    private func trend(_ summary: ReviewSummary, select: @escaping (TrendSelection?) -> Void) -> some View {
         let days = summary.days
         let selected = days.first { $0.date == trendSelection?.date }
         return VStack(alignment: .leading, spacing: 9) {
@@ -2328,15 +2423,16 @@ private struct ReviewView: View {
                 Menu("选日期") {
                     ForEach(days) { day in
                         Button(calendarDate(day.date, format: "M 月 d 日 EEEE")) {
-                            trendSelection = TrendSelection(date: day.date, category: nil)
+                            select(TrendSelection(date: day.date, category: nil))
                         }
                     }
                 }
                 if trendSelection != nil {
-                    Button("查看整个周期") { trendSelection = nil }
+                    Button("查看整个周期") { select(nil) }
                 }
             }
-            ReviewTrendChart(days: days, categoryName: manager.categoryName, selection: $trendSelection)
+            ReviewTrendChart(days: days, categoryName: manager.categoryName,
+                             selection: Binding(get: { trendSelection }, set: select))
             if let selected {
                 HStack {
                     Text("\(calendarDate(selected.date, format: "M 月 d 日 EEEE")) · \(selected.total > 0 ? durationText(selected.total) : "暂无计时")")
@@ -2344,7 +2440,7 @@ private struct ReviewView: View {
                     Spacer()
                     if trendSelection?.category != nil {
                         Button("查看当天所有所选类别") {
-                            trendSelection = TrendSelection(date: selected.date, category: nil)
+                            select(TrendSelection(date: selected.date, category: nil))
                         }
                         .buttonStyle(.borderless)
                     }
@@ -2353,7 +2449,7 @@ private struct ReviewView: View {
                     HStack(spacing: 7) {
                         ForEach(selected.categories) { item in
                             Button {
-                                trendSelection = TrendSelection(date: selected.date, category: item.category)
+                                select(TrendSelection(date: selected.date, category: item.category))
                             } label: {
                                 HStack(spacing: 5) {
                                     CategoryDot(category: item.category)
@@ -2366,11 +2462,235 @@ private struct ReviewView: View {
                     }
                 }
             } else {
-                Text("点日期查看当天记录，点色块对比该类别在各天的时长。")
+                Text("点色块查看当天的分类明细，并比较该类别在各天的时长。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(16).cardBackground()
+    }
+}
+
+private struct CategoryReviewSelection: Equatable {
+    let category: ActivityCategory
+    let day: Date?
+}
+
+private struct CategoryReviewCard: View {
+    private enum Order: String, CaseIterable, Identifiable {
+        case date = "按日期"
+        case task = "按事项合并"
+
+        var id: Self { self }
+    }
+
+    private enum Contents: String, CaseIterable, Identifiable {
+        case all = "全部事项"
+        case actual = "实际"
+        case planned = "规划"
+
+        var id: Self { self }
+
+        func includes(_ entry: ReviewCategoryItems.Entry) -> Bool {
+            switch self {
+            case .all: return true
+            case .actual: return entry.actual != nil
+            case .planned: return entry.actual == nil
+            }
+        }
+    }
+
+    @ObservedObject var manager: TimeManager
+    let context: ReviewCategoryItems
+    let category: ActivityCategory
+    let period: ReviewPeriod
+    let notesOnly: Bool
+    let edit: (Activity) -> Void
+    let editPlan: (WorkPlan) -> Void
+    let delete: (Activity) -> Void
+    let back: () -> Void
+    let wholePeriod: (() -> Void)?
+    @State private var order = Order.date
+    @State private var contents = Contents.all
+    @State private var editingReflection: UUID?
+
+    var body: some View {
+        let items = context.entries.filter { $0.category == category }
+        let visible = items.filter(contents.includes)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Label(manager.categoryName(category), systemImage: "circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color(nsColor: colorForCategory(category)))
+                    .accessibilityLabel("分类明细 \(manager.categoryName(category))")
+                Spacer()
+                Button("返回类别", systemImage: "chevron.backward", action: back)
+                    .buttonStyle(.borderless)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(period.label(at: context.summary.interval.start))
+                    Spacer()
+                    periodTotals(items)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(period.label(at: context.summary.interval.start))
+                    periodTotals(items)
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Picker("显示内容", selection: $contents) {
+                    ForEach(Contents.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden().fixedSize()
+                Picker("排列方式", selection: $order) {
+                    ForEach(Order.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden().fixedSize()
+                Spacer(minLength: 0)
+                if let wholePeriod {
+                    Button("查看整个周期", action: wholePeriod).buttonStyle(.borderless)
+                }
+            }
+            if notesOnly {
+                Text("仅看有心得").font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            if visible.isEmpty {
+                Text("这个范围暂无\(contents == .all ? "事项" : contents.rawValue + "记录")。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if order == .date {
+                dateList(visible)
+            } else {
+                taskList(visible)
+            }
+        }
+        .padding(16)
+        .cardBackground()
+    }
+
+    private func periodTotals(_ items: [ReviewCategoryItems.Entry]) -> some View {
+        let count = items.compactMap(\.actual).count
+        let actual = context.summary.categories.first { $0.category == category }?.seconds ?? 0
+        return Text("实际 \(durationText(actual)) · \(count) 段记录 · \(items.count - count) 项规划")
+            .monospacedDigit()
+    }
+
+    private func dateList(_ items: [ReviewCategoryItems.Entry]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(context.days(for: items)) { day in
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(day.date.map { calendarDate($0, format: "M 月 d 日 EEEE") } ?? "周期规划")
+                        .font(.subheadline.weight(.semibold))
+                    ForEach(day.entries) { entry in
+                        entryRow(entry)
+                    }
+                }
+            }
+        }
+    }
+
+    private func taskList(_ items: [ReviewCategoryItems.Entry]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 9) {
+            ForEach(context.tasks(for: items)) { task in
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(context.days(for: task.entries)) { day in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(day.date.map { calendarDate($0, format: "M 月 d 日 EEEE") } ?? "周期规划")
+                                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                ForEach(day.entries) { entry in entryRow(entry) }
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(task.title).font(.subheadline.weight(.semibold))
+                        Text(taskTotals(task.entries)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 3)
+                }
+                Divider()
+            }
+        }
+    }
+
+    private func taskTotals(_ entries: [ReviewCategoryItems.Entry]) -> String {
+        let records = entries.compactMap(\.actual)
+        let actual = records.reduce(0.0) { $0 + context.summary.duration(for: $1) }
+        let planned = context.plannedDuration(for: entries)
+        var parts: [String] = []
+        if records.count < entries.count {
+            let count = entries.count - records.count
+            parts.append(planned > 0 ? "规划 \(durationText(planned)) · \(count) 项" : "规划 \(count) 项")
+        }
+        if !records.isEmpty { parts.append("实际 \(durationText(actual)) · \(records.count) 段") }
+        return parts.joined(separator: "  /  ")
+    }
+
+    @ViewBuilder
+    private func entryRow(_ entry: ReviewCategoryItems.Entry) -> some View {
+        switch entry {
+        case .actual(let record):
+            ActivityRow(manager: manager, record: record, interval: context.summary.interval,
+                        editingReflection: $editingReflection, creditedDuration: context.summary.duration(for: record),
+                        showsUnplanned: manager.linkedPlanTitle(planID: record.planID, cycleItemID: record.cycleItemID) == nil,
+                        edit: { edit(record) }, delete: { delete(record) }, inCategoryDetail: true,
+                        collapsesReflection: order == .date, openLinkedPlan: context.linkedPlan(for: record).map { plan in { editPlan(plan) } })
+                .padding(.vertical, 3)
+        case .planned(let plan):
+            let interval = context.summary.interval
+            let start = max(interval.start, plan.start)
+            let end = min(interval.end, plan.end)
+            let endFormat = localCalendar.isDate(start, inSameDayAs: end) ? "HH:mm" : "M/d HH:mm"
+            let time = "\(calendarDate(start, format: "HH:mm"))–\(calendarDate(end, format: endFormat))"
+            planRow(title: plan.title, time: time, detail: durationText(end.timeIntervalSince(start)),
+                    notes: plan.notes, comparisonNote: plan.comparisonNote,
+                    linked: context.hasLinkedRecord(for: plan), open: { editPlan(plan) })
+        case .cycle(let item, let period, let date):
+            planRow(title: item.title, time: PlanCycle(period).title,
+                    detail: period == .day ? "本期无时段" : period.label(at: date),
+                    notes: item.notes, comparisonNote: nil, linked: context.hasLinkedRecord(for: item), open: nil)
+        }
+    }
+
+    private func planRow(title: String, time: String, detail: String, notes: String?,
+                         comparisonNote: String?, linked: Bool, open: (() -> Void)?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                CategoryDot(category: category)
+                Text(time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    Text(linked ? "规划 · 已关联计时" : "规划 · 本期暂无关联计时")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                if let open {
+                    Button(action: open) { Image(systemName: "calendar") }
+                        .buttonStyle(.borderless).accessibilityLabel("查看规划 \(title)")
+                }
+            }
+            if notes != nil || comparisonNote != nil {
+                DisclosureGroup(notes == nil ? "对比心得" : "规划备注") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let notes { Text(notes) }
+                        if let comparisonNote {
+                            if notes != nil { Text("对比心得").fontWeight(.medium) }
+                            Text(comparisonNote)
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .padding(.top, 4)
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                .padding(.leading, 16)
+            }
+        }
+        .padding(.vertical, 3)
     }
 }
 
