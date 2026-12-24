@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import EventKit
 import Foundation
@@ -215,6 +216,21 @@ struct ReminderGroups {
     }
 }
 
+// Only the dial observes the clock. The status item subscribes independently.
+// Publishing either on TimeManager makes every open screen recompute each second.
+@MainActor
+final class TimerDisplay: ObservableObject {
+    @Published private(set) var now = Date()
+    private let title = CurrentValueSubject<String, Never>("")
+    var menuBarTitle: AnyPublisher<String, Never> { title.eraseToAnyPublisher() }
+
+    func update(at instant: Date, label: String) {
+        guard label != title.value else { return }
+        now = instant
+        title.send(label)
+    }
+}
+
 @MainActor
 final class TimeManager: ObservableObject {
     @Published private(set) var log = ActivityLog()
@@ -241,8 +257,9 @@ final class TimeManager: ObservableObject {
     @Published var breakMode = FocusBreakMode.manual {
         didSet { defaults.set(breakMode.rawValue, forKey: "focusBreakMode") }
     }
-    @Published private(set) var timerNow = Date()
-    @Published private(set) var menuBarTitle = ""
+    let timerDisplay = TimerDisplay()
+    private var clockTask: Task<Void, Never>?
+    private var windowOpen = false
     @Published private(set) var latestFinishedID: UUID?
     @Published private(set) var reviewDirectory = AppPaths.defaultReports
     private var keepDeadlineNotificationUntil = Date.distantPast
@@ -286,6 +303,8 @@ final class TimeManager: ObservableObject {
     private var canWriteLog = true
     private var reportStamps: [String: Int] = [:]
     private var nextHistoryRefresh = Date.distantPast
+    private var historyChanged = false
+    private var pendingWindowRefresh: Task<Void, Never>?
 
     var active: ActiveActivity? { log.active }
     var focusBreak: FocusBreak? { log.focusBreak }
@@ -421,29 +440,23 @@ final class TimeManager: ObservableObject {
 
         #if os(macOS)
         tickTimer()
-        Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard let self else { return }
-                self.tickTimer()
-            }
-        }
         #endif
         Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: .EKEventStoreChanged) {
                 guard let self else { return }
+                self.historyChanged = true
                 self.refreshTodayEvents()
                 await self.refreshReminders()
             }
         }
         Task { [weak self] in
-            await self?.reloadPermissions()
+            await self?.reloadPermissions(includeHistory: false)
             while !Task.isCancelled {
                 self?.retryChangedReports()
                 self?.exportScheduledReports()
                 try? await Task.sleep(for: .seconds(60))
                 self?.refreshCalendarStatus()
-                self?.remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+                self?.updateReminderAccess()
                 await self?.refreshReminders()
                 await self?.refreshNotificationSettings()
             }
@@ -495,6 +508,9 @@ final class TimeManager: ObservableObject {
         next.active = session
         guard saveLog(next) else { return false }
         status = "已调整当前计时起点"
+        // Align the next display update and deadline to the corrected start.
+        clockTask?.cancel()
+        clockTask = nil
         tickTimer()
         updateFocusReminders()
         return true
@@ -892,7 +908,6 @@ final class TimeManager: ObservableObject {
     func tickTimer() {
         let now = Date.now
         if active != nil || focusBreak != nil {
-            if Int(timerNow.timeIntervalSinceReferenceDate) != Int(now.timeIntervalSinceReferenceDate) { timerNow = now }
             if let active, let timing = active.focusTiming,
                let end = active.timer.deadline(for: timing.target), end <= now {
                 finish(at: end, completed: timing)
@@ -911,7 +926,34 @@ final class TimeManager: ObservableObject {
             let pause = clock.runningSince == nil ? "暂停 " : ""
             label = "休息 · \(pause)剩余 \(focusTimeText(rest.target - clock.elapsed(at: now), countdown: true))"
         }
-        if menuBarTitle != label { menuBarTitle = label }
+        timerDisplay.update(at: now, label: label)
+        #if os(macOS)
+        updateClockTask()
+        #endif
+    }
+
+    // Wake only for a running clock. A late wake always recomputes from the
+    // recorded timestamps, including after system sleep and pauses.
+    private func updateClockTask() {
+        guard let clock = active?.timer ?? focusBreak?.clock, clock.runningSince != nil else {
+            clockTask?.cancel()
+            clockTask = nil
+            return
+        }
+        guard clockTask == nil else { return }
+        clockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let clock = self?.active?.timer ?? self?.focusBreak?.clock,
+                      clock.runningSince != nil else { return }
+                let elapsed = clock.elapsed(at: .now)
+                let untilNextSecond = 1 - elapsed.truncatingRemainder(dividingBy: 1)
+                do {
+                    try await Task.sleep(for: .seconds(max(0.01, untilNextSecond)), tolerance: .milliseconds(15))
+                } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.tickTimer()
+            }
+        }
     }
 
     private static func menuTitle(_ text: String) -> String {
@@ -934,7 +976,6 @@ final class TimeManager: ObservableObject {
             next.focusBreak = rest
         } else { return }
         if saveLog(next) {
-            timerNow = now
             tickTimer()
             updateFocusReminders()
         }
@@ -951,7 +992,6 @@ final class TimeManager: ObservableObject {
         var next = log
         next.focusBreak = rest
         guard saveLog(next) else { return }
-        timerNow = .now
         tickTimer()
         updateFocusReminders()
         announceBreakStart(rest)
@@ -1285,7 +1325,7 @@ final class TimeManager: ObservableObject {
         Task {
             do {
                 _ = try await store.requestFullAccessToReminders()
-                remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+                updateReminderAccess()
                 await refreshReminders()
                 if remindersAccess != .fullAccess {
                     problem = "请在系统设置的「隐私与安全性 → 提醒事项」中启用访问权限。"
@@ -1296,17 +1336,54 @@ final class TimeManager: ObservableObject {
         }
     }
 
-    func refresh() {
-        Task { await reloadPermissions() }
+    // Closing the window keeps recording, mirroring and report scheduling alive.
+    // Only the window consumes these EventKit objects. Ignore in-flight fetches.
+    func setWindowOpen(_ open: Bool) {
+        guard windowOpen != open else { return }
+        windowOpen = open
+        if open {
+            windowBecameKey()
+        } else {
+            pendingWindowRefresh?.cancel()
+            pendingWindowRefresh = nil
+            reminderFetchVersion += 1
+            plannedEvents = []
+            reminders = []
+            reminderLists = []
+        }
     }
 
-    private func reloadPermissions() async {
-        refreshCalendarStatus(includeHistory: true)
-        remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+    // Opening and gaining focus can happen in the same run-loop turn.
+    // Preserve immediate history refresh on a store change or a manual request.
+    func windowBecameKey() {
+        guard windowOpen, pendingWindowRefresh == nil else { return }
+        pendingWindowRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard let self, self.windowOpen else { return }
+            self.pendingWindowRefresh = nil
+            await self.reloadPermissions(includeHistory: self.historyChanged)
+        }
+    }
+
+    func refresh() {
+        pendingWindowRefresh?.cancel()
+        pendingWindowRefresh = nil
+        Task { await reloadPermissions(includeHistory: true) }
+    }
+
+    private func updateReminderAccess() {
+        let access = EKEventStore.authorizationStatus(for: .reminder)
+        if remindersAccess != access { remindersAccess = access }
+    }
+
+    private func reloadPermissions(includeHistory: Bool) async {
+        refreshCalendarStatus(includeHistory: includeHistory)
+        updateReminderAccess()
         await refreshReminders()
         await refreshNotificationSettings()
         #if os(macOS)
-        loginStatus = SMAppService.mainApp.status
+        let currentLoginStatus = SMAppService.mainApp.status
+        if loginStatus != currentLoginStatus { loginStatus = currentLoginStatus }
         #endif
 
         if hasNotificationAccess, reviewNotificationEnabled {
@@ -1318,15 +1395,18 @@ final class TimeManager: ObservableObject {
     }
 
     private func refreshCalendarStatus(includeHistory: Bool = false) {
-        calendarAccess = EKEventStore.authorizationStatus(for: .event)
+        let access = EKEventStore.authorizationStatus(for: .event)
+        if calendarAccess != access { calendarAccess = access }
         guard hasCalendarAccess else {
-            plannedEvents = []
-            availableSources = []
+            nextHistoryRefresh = .distantPast
+            if !plannedEvents.isEmpty { plannedEvents = [] }
+            if !availableSources.isEmpty { availableSources = [] }
             return
         }
         availableSources = store.sources.filter { $0.sourceType == .calDAV || $0.sourceType == .local }
         refreshTodayEvents()
         if includeHistory || Date.now >= nextHistoryRefresh {
+            historyChanged = false
             importCalendarHistory()
             nextHistoryRefresh = .now.addingTimeInterval(300)
         }
@@ -1388,6 +1468,7 @@ final class TimeManager: ObservableObject {
     }
 
     private func refreshTodayEvents() {
+        guard windowOpen else { return }
         plannedEvents = scheduledEvents(in: ReviewPeriod.day.interval(at: .now))
     }
 
@@ -1551,17 +1632,18 @@ final class TimeManager: ObservableObject {
     }
 
     private func refreshReminders() async {
+        guard windowOpen else { return }
         reminderFetchVersion += 1
         let version = reminderFetchVersion
         guard remindersAccess == .fullAccess else {
-            reminders = []
-            reminderLists = []
+            if !reminders.isEmpty { reminders = [] }
+            if !reminderLists.isEmpty { reminderLists = [] }
             return
         }
         reminderLists = store.calendars(for: .reminder).sorted {
             $0.title.localizedStandardCompare($1.title) == .orderedAscending
         }
-        let predicate = store.predicateForReminders(in: nil)
+        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
         let open: [EKReminder] = await withCheckedContinuation { continuation in
             store.fetchReminders(matching: predicate) { items in
                 continuation.resume(returning: (items ?? []).filter { !$0.isCompleted })

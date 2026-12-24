@@ -780,12 +780,25 @@ var localCalendar: Calendar {
     return calendar
 }
 
+// Reuse immutable formatters across time-axis rows. Keep the cache bounded
+// and let the system discard entries under memory pressure.
+private let calendarFormatters: NSCache<NSString, DateFormatter> = {
+    let cache = NSCache<NSString, DateFormatter>()
+    cache.countLimit = 12
+    return cache
+}()
+
 func calendarDate(_ date: Date, format: String = "yyyy-MM-dd") -> String {
+    let key = format as NSString
+    if let formatter = calendarFormatters.object(forKey: key) {
+        return formatter.string(from: date)
+    }
     let formatter = DateFormatter()
     formatter.calendar = localCalendar
     formatter.locale = Locale(identifier: "zh_CN")
     formatter.timeZone = localCalendar.timeZone
     formatter.dateFormat = format
+    calendarFormatters.setObject(formatter, forKey: key)
     return formatter.string(from: date)
 }
 

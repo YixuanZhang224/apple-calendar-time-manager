@@ -151,9 +151,11 @@ private struct CalendarTimeWindow: View {
             .handlesExternalEvents(preferring: [CalendarTimeDelegate.windowURL.absoluteString],
                                    allowing: [CalendarTimeDelegate.windowURL.absoluteString])
             .onAppear {
+                appDelegate.manager.setWindowOpen(true)
                 let show = openWindow
                 appDelegate.showMainWindow = { show(id: "main") }
             }
+            .onDisappear { appDelegate.manager.setWindowOpen(false) }
             .onOpenURL { url in
                 if url == CalendarTimeDelegate.windowURL { NSApp.activate(ignoringOtherApps: true) }
             }
@@ -225,7 +227,7 @@ private final class TimerStatusMenu: NSObject {
         button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button?.toolTip = "单击打开计时菜单，双击打开 InTime"
         idleImage?.isTemplate = true
-        statusObservation = manager.$menuBarTitle.sink { [weak self] title in
+        statusObservation = manager.timerDisplay.menuBarTitle.sink { [weak self] title in
             self?.updateTitle(title)
         }
     }
@@ -341,6 +343,69 @@ private enum Screen: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+// A stable AppKit control avoids accumulating SwiftUI picker projections
+// when unrelated model changes cause a parent view to refresh on macOS 26.
+struct FixedSegments<Value: Equatable>: NSViewRepresentable {
+    let label: String
+    let values: [Value]
+    let titles: [String]
+    @Binding var selection: Value
+
+    init(_ label: String, selection: Binding<Value>, values: [Value], title: (Value) -> String) {
+        self.label = label
+        self.values = values
+        self.titles = values.map(title)
+        _selection = selection
+    }
+
+    final class Coordinator: NSObject {
+        var selection: Binding<Value>
+        var values: [Value]
+        init(_ selection: Binding<Value>, values: [Value]) {
+            self.selection = selection
+            self.values = values
+        }
+
+        @MainActor @objc func selectScreen(_ sender: NSSegmentedControl) {
+            let index = sender.selectedSegment
+            guard values.indices.contains(index), selection.wrappedValue != values[index] else { return }
+            selection.wrappedValue = values[index]
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($selection, values: values) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: titles, trackingMode: .selectOne,
+                                         target: context.coordinator,
+                                         action: #selector(Coordinator.selectScreen(_:)))
+        control.segmentDistribution = .fillEqually
+        control.setAccessibilityLabel(label)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        context.coordinator.values = values
+        control.isEnabled = context.environment.isEnabled
+        let size: NSControl.ControlSize = context.environment.controlSize == .small ? .small : .regular
+        if control.controlSize != size { control.controlSize = size }
+        if control.segmentCount != titles.count { control.segmentCount = titles.count }
+        for (index, title) in titles.enumerated() where control.label(forSegment: index) != title {
+            control.setLabel(title, forSegment: index)
+        }
+        let index = values.firstIndex(of: selection) ?? -1
+        if control.selectedSegment != index { control.selectedSegment = index }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        let ideal = nsView.intrinsicContentSize
+        return CGSize(width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? ideal.width, height: ideal.height)
+    }
+}
+
+private typealias ScreenSelector = FixedSegments<Screen>
+
 enum ScheduledDeletion {
     case reminder(ReminderEntry)
     case plan(WorkPlan)
@@ -435,7 +500,7 @@ private struct MainView: View {
         .frame(minWidth: 720, minHeight: 570)
         .background(theme.windowColor)
         .onChange(of: controlState) { _, state in
-            if state == .key { manager.refresh() }
+            if state == .key { manager.windowBecameKey() }
         }
         .alert("InTime", isPresented: Binding(
             get: { manager.problem != nil }, set: { if !$0 { manager.problem = nil } }
@@ -474,12 +539,8 @@ private struct MainView: View {
                 .foregroundStyle(.secondary)
                 .font(.callout)
             Spacer()
-            Picker("视图", selection: $screen) {
-                ForEach(Screen.allCases) { item in Text(item.rawValue).tag(item) }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 252)
+            ScreenSelector("视图", selection: $screen, values: Screen.allCases) { $0.rawValue }
+                .frame(width: 252)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 8)
@@ -1307,7 +1368,6 @@ private struct FocusCard: View {
     private var target: TimeInterval? {
         manager.focusBreak?.target ?? (idle ? manager.selectedFocusTiming?.target : manager.active?.focusTiming?.target)
     }
-    private var elapsed: TimeInterval { clock?.elapsed(at: manager.timerNow) ?? 0 }
     private var paused: Bool { clock != nil && clock?.runningSince == nil }
     private var paper: Color { theme.palette?.surface ?? tone(light: 0xf9f7ef, dark: 0x17231f) }
     private var ink: Color { theme.palette?.text ?? tone(light: 0x172c26, dark: 0xf2f5ef) }
@@ -1337,14 +1397,10 @@ private struct FocusCard: View {
                     Button("补记", systemImage: "plus", action: addRecord).buttonStyle(.borderless)
                 }
                 if idle {
-                    Picker("计时模式", selection: Binding(
+                    FixedSegments("计时模式", selection: Binding(
                         get: { manager.selectedPreset != nil },
                         set: { manager.selectedPreset = $0 ? .standard : nil }
-                    )) {
-                        Text("番茄倒计时").tag(true)
-                        Text("正计时").tag(false)
-                    }
-                    .labelsHidden().pickerStyle(.segmented)
+                    ), values: [true, false]) { $0 ? "番茄倒计时" : "正计时" }
                     HStack(alignment: .top, spacing: 8) {
                         TaskTitleField(title: $title, history: manager.taskTitleHistory, submit: begin)
                         CategoryPicker(manager: manager, choices: manager.categories,
@@ -1352,12 +1408,12 @@ private struct FocusCard: View {
                             .frame(maxWidth: 155)
                     }
                     if let preset = manager.selectedPreset {
-                        Picker("专注时长（分钟）", selection: Binding(
-                            get: { preset }, set: { manager.selectedPreset = $0 }
-                        )) {
-                            ForEach(FocusPreset.allCases) { Text($0.label).tag($0) }
+                        HStack {
+                            Text("专注时长（分钟）")
+                            FixedSegments("专注时长（分钟）", selection: Binding(
+                                get: { preset }, set: { manager.selectedPreset = $0 }
+                            ), values: FocusPreset.allCases) { $0.label }
                         }
-                        .pickerStyle(.segmented)
                         if preset == .custom {
                             HStack(spacing: 10) {
                                 TimerDurationField(label: "专注", unit: "分钟", range: FocusTiming.focusRange,
@@ -1435,26 +1491,9 @@ private struct FocusCard: View {
     }
 
     private var dial: some View {
-        let remaining = target.map { max(0, $0 - elapsed) }
-        let progress = target.map { max(0, min(1, 1 - elapsed / $0)) }
-            ?? (elapsed.truncatingRemainder(dividingBy: 1500) / 1500)
-        let phase = idle ? (target == nil ? "准备计时" : "准备专注")
-            : (paused ? "已暂停" : (isRest ? (clock == nil ? "专注完成" : "休息中") : "专注中"))
-        return ZStack {
-            Circle().stroke(theme.palette?.border ?? tone(light: 0xdce7da, dark: 0x344b40), lineWidth: 7)
-            Circle().trim(from: 0, to: progress).stroke(accent, style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            VStack(spacing: 6) {
-                Text(phase).font(.caption.weight(.semibold)).foregroundStyle(accent)
-                Text(focusTimeText(remaining ?? elapsed, countdown: remaining != nil))
-                    .font(.system(size: 39, weight: .semibold, design: .monospaced))
-                    .minimumScaleFactor(0.65).lineLimit(1).padding(.horizontal, 15)
-                Text(isRest ? "休息倒计时" : (target == nil ? "累计工作时间" : "专注倒计时"))
-                    .font(.caption).foregroundStyle(muted)
-            }
-        }
-        .frame(width: 172, height: 172)
-        .accessibilityElement(children: .combine)
+        FocusDial(display: manager.timerDisplay, clock: clock, target: target,
+                  idle: idle, paused: paused, isRest: isRest, accent: accent, muted: muted,
+                  track: theme.palette?.border ?? tone(light: 0xdce7da, dark: 0x344b40))
     }
 
     private func primary(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -1473,6 +1512,42 @@ private struct FocusCard: View {
     private func begin() {
         manager.start(manager.selectedCategory, title: title, preset: manager.selectedPreset)
         if manager.active != nil { title = "" }
+    }
+}
+
+private struct FocusDial: View {
+    @ObservedObject var display: TimerDisplay
+    let clock: FocusClock?
+    let target: TimeInterval?
+    let idle: Bool
+    let paused: Bool
+    let isRest: Bool
+    let accent: Color
+    let muted: Color
+    let track: Color
+
+    var body: some View {
+        let elapsed = clock?.elapsed(at: display.now) ?? 0
+        let remaining = target.map { max(0, $0 - elapsed) }
+        let progress = target.map { max(0, min(1, 1 - elapsed / $0)) }
+            ?? (elapsed.truncatingRemainder(dividingBy: 1500) / 1500)
+        let phase = idle ? (target == nil ? "准备计时" : "准备专注")
+            : (paused ? "已暂停" : (isRest ? (clock == nil ? "专注完成" : "休息中") : "专注中"))
+        return ZStack {
+            Circle().stroke(track, lineWidth: 7)
+            Circle().trim(from: 0, to: progress).stroke(accent, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            VStack(spacing: 6) {
+                Text(phase).font(.caption.weight(.semibold)).foregroundStyle(accent)
+                Text(focusTimeText(remaining ?? elapsed, countdown: remaining != nil))
+                    .font(.system(size: 39, weight: .semibold, design: .monospaced))
+                    .minimumScaleFactor(0.65).lineLimit(1).padding(.horizontal, 15)
+                Text(isRest ? "休息倒计时" : (target == nil ? "累计工作时间" : "专注倒计时"))
+                    .font(.caption).foregroundStyle(muted)
+            }
+        }
+        .frame(width: 172, height: 172)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -2057,12 +2132,8 @@ private struct ReviewView: View {
 
     private var periodControls: some View {
         HStack(spacing: 12) {
-            Picker("复盘周期", selection: $period) {
-                ForEach(ReviewPeriod.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 132)
+            FixedSegments("复盘周期", selection: $period, values: ReviewPeriod.allCases) { $0.rawValue }
+                .frame(width: 132)
             Button { move(-1) } label: { Image(systemName: "chevron.left") }
                 .accessibilityLabel("上一周期")
             Text(period.label(at: date)).monospacedDigit().font(.headline)
@@ -2104,13 +2175,10 @@ private struct ReviewView: View {
 
     private var categoryFilter: some View {
         HStack(spacing: 12) {
-            Picker("复盘分类范围", selection: Binding(
-                get: { categoryScope },
-                set: { storedCategoryScope = $0.rawValue }
-            )) {
-                ForEach(CategoryScope.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .labelsHidden().pickerStyle(.segmented).frame(width: 242)
+            FixedSegments("复盘分类范围", selection: Binding(
+                get: { categoryScope }, set: { storedCategoryScope = $0.rawValue }
+            ), values: CategoryScope.allCases) { $0.rawValue }
+                .frame(width: 242)
             if categoryScope == .custom {
                 customCategoryPicker
             }
@@ -3172,10 +3240,10 @@ private struct FocusTimerSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("专注计时").font(.headline)
-            Picker("休息方式", selection: $manager.breakMode) {
-                ForEach(FocusBreakMode.allCases) { Text($0.rawValue).tag($0) }
+            HStack {
+                Text("休息方式")
+                FixedSegments("休息方式", selection: $manager.breakMode, values: FocusBreakMode.allCases) { $0.rawValue }
             }
-            .pickerStyle(.segmented)
             .frame(maxWidth: 340, alignment: .leading)
 
             Divider()
@@ -3217,6 +3285,17 @@ private struct FocusTimerSettings: View {
     }
 }
 
+private struct ThemePicker: View {
+    @Binding var theme: InTimeTheme
+
+    var body: some View {
+        Picker("主题", selection: $theme) {
+            ForEach(InTimeTheme.allCases) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.menu)
+    }
+}
+
 private struct SettingsView: View {
     @ObservedObject var manager: TimeManager
     @Binding var theme: InTimeTheme
@@ -3225,11 +3304,8 @@ private struct SettingsView: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("外观").font(.headline)
-                Picker("主题", selection: $theme) {
-                    ForEach(InTimeTheme.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: 245, alignment: .leading)
+                ThemePicker(theme: $theme)
+                    .frame(maxWidth: 245, alignment: .leading)
             }
             .padding(16)
             .cardBackground()

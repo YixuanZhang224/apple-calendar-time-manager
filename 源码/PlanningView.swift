@@ -1,3 +1,4 @@
+import Combine
 import EventKit
 import SwiftUI
 
@@ -251,8 +252,9 @@ struct PlanningView: View {
             if gridJump == nil { planJump = nil }
         }
         .onPreferenceChange(PlanningFrames.self) { frames = $0 }
-        .task(id: visibleRange) { refreshCalendar() }
-        .onReceive(manager.$plannedEvents) { _ in refreshCalendar() }
+        // The task owns initial loading. Published also emits immediately on subscription.
+        .task(id: showsPlanning ? visibleRange : nil) { refreshCalendar() }
+        .onReceive(manager.$plannedEvents.dropFirst()) { _ in refreshCalendar() }
         .sheet(isPresented: $addingReminder) { ReminderForm(manager: manager) }
         .sheet(item: $cycleDraft) { request in
             CyclePlanForm(manager: manager, cycle: request.cycle, date: request.date, item: request.item,
@@ -345,10 +347,8 @@ struct PlanningView: View {
                 .accessibilityLabel("后一\(unit)")
             Button(period == .day ? "今天" : "本\(unit)") { date = .now }
             PlanningDatePicker(label: "规划日期", selection: $date, compact: true)
-            Picker("规划范围", selection: $period) {
-                ForEach(ReviewPeriod.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .labelsHidden().pickerStyle(.segmented).frame(width: 96)
+            FixedSegments("规划范围", selection: $period, values: ReviewPeriod.allCases) { $0.rawValue }
+                .frame(width: 96)
         }
     }
 
@@ -452,10 +452,8 @@ struct PlanningView: View {
                 .accessibilityLabel("收起待安排").help("收起待安排")
             }
             HStack(spacing: 6) {
-                Picker("待安排周期", selection: queuePeriod) {
-                    ForEach(ReviewPeriod.allCases) { Text($0.rawValue).tag(Optional($0)) }
-                }
-                .labelsHidden().pickerStyle(.segmented)
+                FixedSegments("待安排周期", selection: queuePeriod,
+                              values: ReviewPeriod.allCases.map(Optional.some)) { $0?.rawValue ?? "" }
                 Divider().frame(height: 16)
                 queuePageButton(.year, title: "年计划", icon: "calendar.badge.clock")
                 queuePageButton(.reminders, title: "苹果提醒事项", icon: "bell")
@@ -927,6 +925,10 @@ struct PlanningView: View {
     }
 
     private func refreshCalendar() {
+        guard showsPlanning else {
+            if !calendarEntries.isEmpty { calendarEntries = [] }
+            return
+        }
         calendarEntries = manager.scheduledEvents(in: visibleRange).enumerated().map {
             PlanningEntry($0.element, occurrence: $0.offset)
         }
